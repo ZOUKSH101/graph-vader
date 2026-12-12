@@ -30,8 +30,8 @@ try {
         New-Item -ItemType Directory -Force -Path $hubDir | Out-Null
         ConvertTo-SecureString $key -AsPlainText -Force | ConvertFrom-SecureString | Set-Content -Path (Join-Path $hubDir 'key.dpapi')
         $url = (Get-Content -Raw (Join-Path $hubDir 'config.json') | ConvertFrom-Json).url
-        Set-Content -Path (Join-Path $hubDir 'connector-url.txt') -Value "$url/mcp/$key"
-        Write-Host "New connector URL saved to $hubDir\connector-url.txt. Re-paste it in every connector."
+        Set-Content -Path (Join-Path $hubDir 'connector-url.txt') -Value "$url/mcp/<URL_KEY>"
+        Write-Host "New key saved (encrypted). Copy the connector URL with scripts\copy-connector-url.ps1 and re-paste it in every connector."
         $key = $null
     }
 } finally { Pop-Location }

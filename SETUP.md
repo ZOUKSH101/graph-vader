@@ -105,7 +105,8 @@ PowerShell scripts wrap the steps above for Windows users and store the URL key 
 
 | Script | Purpose |
 |---|---|
-| `scripts\deploy.ps1` | Login check, database, schema, deploy, key; writes the connector URL to `%USERPROFILE%\.graph-vader\connector-url.txt`. |
+| `scripts\deploy.ps1` | Login check, database, schema, deploy, key; stores the key encrypted (DPAPI) and writes a key-free URL skeleton to `%USERPROFILE%\.graph-vader\connector-url.txt`. |
+| `scripts\copy-connector-url.ps1` | Puts the full connector URL (add `-Dashboard` for the dashboard URL) on the clipboard without printing the key. |
 | `scripts\set-secrets.ps1` | `-Gemini`, `-Canvas`, `-RotateKey`, with hidden prompts. |
 | `scripts\register-task.ps1` | Scheduled tasks for a daily brief notification and optional clustering. |
 | `scripts\runner.mjs` | Laptop runner: `brief`, `cluster`, `status`, `open`. |

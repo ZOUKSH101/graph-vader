@@ -81,10 +81,10 @@ try {
 
     Write-Host ''
     Write-Host 'Done.'
-    $shown = if ($ShowKey) { $key } else { $key.Substring(0, 4) + '...(hidden, see connector-url.txt)' }
+    $shown = if ($ShowKey) { $key } else { $key.Substring(0, 4) + '...(hidden; copy it with scripts\copy-connector-url.ps1)' }
     Write-Host "Connector URL (paste into claude.ai, ChatGPT, Claude Code):  $url/mcp/$shown"
     Write-Host "Dashboard:                                                         $url/ui/$shown"
-    Set-Content -Path (Join-Path $hubDir 'dashboard-url.txt') -Value "$url/ui/$key"
-    Set-Content -Path (Join-Path $hubDir 'connector-url.txt') -Value "$url/mcp/$key"
-    Write-Host "(Both are also saved in $hubDir\connector-url.txt. Treat that URL like a password.)"
+    Set-Content -Path (Join-Path $hubDir 'dashboard-url.txt') -Value "$url/ui/<URL_KEY>"
+    Set-Content -Path (Join-Path $hubDir 'connector-url.txt') -Value "$url/mcp/<URL_KEY>"
+    Write-Host "(Both are also saved in $hubDir\connector-url.txt. The key is not written there; copy the real URL with scripts\copy-connector-url.ps1)"
 } finally { Pop-Location; $key = $null }
