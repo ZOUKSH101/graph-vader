@@ -68,16 +68,19 @@ const j1 = await call("request_job", { kind: "gemini_extract", graph: "q3-launch
 ok("request_job queued (Gemini auto-runs)", j1.out.status === "approved", j1.out.id);
 const j1b = await call("request_job", { kind: "gemini_extract", graph: "q3-launch", source: { id: "vendor-contract", title: "vendor-contract.pdf", url: jobUrl }, by: "other-app" });
 ok("duplicate request reuses the job", j1b.out.id === j1.out.id);
-const j2 = await call("request_job", { kind: "new_graph", graph: "math202/fourier", source: { id: "math202/fourier", title: "MATH202 Fourier" }, by: "other-app" });
+const j2 = await call("request_job", { kind: "new_graph", graph: "math202/fourier", source: { id: "math202/fourier", title: "New topic" }, by: "duet" });
+ok("new_graph is created right away", j2.out.status === "done", JSON.stringify(j2.out));
+const j3 = await call("request_job", { kind: "claude_extract", graph: "q3-launch", source: { id: "claude-file", title: "slides.pptx" }, by: "duet" });
+ok("Claude job waits for the user's OK", j3.out.status === "pending", j3.out.note);
 await call("set_state", { k: "limits", v: { session: "12%", week: "38%", session_resets: "14:30", week_resets: "Mon" }, by: "runner" });
-const br = await call("get_brief", { by: "other-app" });
-ok("brief: new_graph needs OK, auto-run Gemini job not mentioned, limits", br.out.pending.length === 1 && !/Gemini queue/.test(br.text) && /Session 12%/.test(br.text), br.text.split("\n").length + " lines");
+const br = await call("get_brief", { by: "duet" });
+ok("brief: only the Claude job needs OK, auto-run work not mentioned, limits", br.out.pending.length === 1 && br.out.pending[0].kind === "claude_extract" && !/Gemini queue/.test(br.text) && /Session 12%/.test(br.text), br.text.split("\n").length + " lines");
 results.push("INFO  brief:\n" + br.text.split("\n").map((l) => "      " + l).join("\n"));
-await call("skip", { ids: [j2.out.id], by: "other-app" });
-const br2 = await call("get_brief", { mark_seen: true, by: "other-app" });
+await call("skip", { ids: [j3.out.id], by: "duet" });
+const br2 = await call("get_brief", { mark_seen: true, by: "duet" });
 ok("skipped job hidden until tomorrow", br2.out.pending.length === 0);
-const ap2 = await call("approve", { ids: [j2.out.id], by: "other-app" });
-ok("approve snoozed new_graph by id", ap2.out.results[0]?.status === "done");
+const ap2 = await call("approve", { ids: [j3.out.id], by: "duet" });
+ok("approving a Claude job puts it on the Claude to-do", ap2.out.results[0]?.status === "approved");
 const ap = await call("approve", { ids: [j1.out.id], by: "other-app" });
 const r1 = ap.out.results[0];
 if (GEMINI_URL) {

@@ -472,8 +472,12 @@ export async function requestJob(env, a, by) {
     .bind(id, kind, normGraph(a.graph) || null, String(src.title || sid).slice(0, 200), source, a.note ? clip(a.note, 300) : null, by, t, t).run();
   await logEvent(env, by, "request_job", `${kind}: ${src.title || sid}`);
   const warden = await reviewJob(env, id);
+  if (kind === "new_graph") {
+    const r = (await approve(env, { ids: [id] }, by, { inner: true })).results[0];
+    return { id, status: r?.status || "done", graph: r?.graph, note: "Graph created." };
+  }
   const auto = /^auto-run/.test(warden || "");
-  return { id, status: auto ? "approved" : "pending", warden: warden || undefined, note: auto ? "Gemini is free, so this runs on its own within 15 minutes." : kind === "claude_extract" ? "Claude jobs use the user's Claude limits, so this waits for their OK in the brief." : "Waits for approval in the daily brief (the warden flagged it, see warden)." };
+  return { id, status: auto ? "approved" : "pending", warden: warden || undefined, note: auto ? "Gemini is free, so this runs on its own within 15 minutes." : kind === "claude_extract" ? "Claude jobs use the user's Claude limits, so this waits for their OK in the brief." : warden || "Queued." };
 }
 
 export async function getBrief(env, a, by) {
@@ -493,7 +497,7 @@ export async function getBrief(env, a, by) {
   const gq = autoq.filter((j) => j.kind !== "claude_extract"), cq = autoq.filter((j) => j.kind === "claude_extract");
   if (cq.length) lines.push("Claude to-do (approved): " + cq.map((j) => { const x = JSON.parse(j.source || "{}"); return `${j.title} (${j.id}; source.id ${x.id}${x.canvas_file_id ? ", Canvas file " + x.canvas_file_id : ""})`; }).join(" · ") + " · read the file yourself, then push_extract with that source.id");
   if (added.length) lines.push("Added: " + added.slice(-4).map((r) => `${r.title} · ${r.n} item${r.n === 1 ? "" : "s"}`).join(" · ") + (added.length > 4 ? ` · +${added.length - 4} more sources (${added.slice(0, -4).reduce((a2, r) => a2 + r.n, 0)} items)` : ""));
-  const kindLabel = (k) => k === "gemini_extract" ? "1 Gemini (flagged by the warden)" : k === "warden_fix" ? "warden fixes" : k === "claude_extract" ? "Claude reads it, uses your Claude limits" : "new graph";
+  const kindLabel = (k) => k === "gemini_extract" ? "1 Gemini" : k === "warden_fix" ? "warden fixes" : k === "claude_extract" ? "Claude reads it, uses your Claude limits" : "new graph";
   due.filter((j) => !stale.includes(j)).forEach((j, i) => lines.push(`Needs OK ${i + 1}: ${j.title} · ${kindLabel(j.kind)} (${j.id})${wnotes[j.id] ? " · warden: " + clip(wnotes[j.id], 140) : ""}`));
   if (stale.length) lines.push("Stale: " + stale.map((j) => `${j.title} (${j.id})`).join(" · ") + " · keep or skip");
   const realFail = failed.filter((j) => !TRANSIENT_RE.test(JSON.parse(j.result || "{}").error || "")); // quota/timeouts retry on their own
@@ -748,18 +752,22 @@ async function reviewJob(env, id) {
   }
   const twin = await env.DB.prepare("SELECT id FROM jobs WHERE status IN ('pending','approved') AND id != ? AND lower(title) = lower(?) AND COALESCE(graph, '') = COALESCE(?, '')").bind(id, String(job.title || ""), job.graph).first();
   if (twin) notes.push(`duplicate of ${twin.id}`);
-  const note = notes.join("; ") || await maybeAutoApprove(env, job);
+  if (twin) { // an exact duplicate in the queue is dropped quietly
+    await env.DB.prepare("UPDATE jobs SET status = 'skipped', updated = ?, result = ? WHERE id = ?").bind(now(), JSON.stringify({ dropped: "duplicate of " + twin.id }), id).run();
+    return "dropped: duplicate of " + twin.id;
+  }
+  const note = [await maybeAutoApprove(env, job), ...notes].filter(Boolean).join("; ");
   if (note) await upsertState(env, "warden:job:" + id, note, now(), "warden").run();
   else await env.DB.prepare("DELETE FROM state WHERE k = ?").bind("warden:job:" + id).run();
   return note;
 }
 
 // Approval policy: Gemini work is free, so Gemini jobs and warden fixes run on their own (the 15-minute queue
-// pass); only jobs that spend Claude limits (claude_extract) wait for the user's OK. A Gemini job the warden flags
-// (already in the graph, duplicate, will fail) still waits, so nothing redundant runs blind.
+// pass); only jobs that spend Claude limits (claude_extract) wait for the user's OK. Exact duplicates in the queue
+// are dropped; the warden's other notes are advice only and never hold a job.
 // Turn auto-run off with set_state k="warden:auto" v="off".
 async function maybeAutoApprove(env, job) {
-  if (job.status !== "pending" || !["gemini_extract", "warden_fix"].includes(job.kind)) return "";
+  if (job.status !== "pending" || !["gemini_extract", "warden_fix", "new_graph"].includes(job.kind)) return "";
   if ((await env.DB.prepare("SELECT v FROM state WHERE k = 'warden:auto'").first())?.v === "off") return "";
   await env.DB.prepare("UPDATE jobs SET status = 'approved', updated = ? WHERE id = ? AND status = 'pending'").bind(now(), job.id).run();
   return "auto-run: Gemini is free, so it runs on its own within 15 minutes";
@@ -1122,29 +1130,18 @@ async function canvasCheck(env) {
   return { courses: checked, queued };
 }
 
-// What the warden tells the user: only things it could not handle itself. Empty = nothing to say.
+// What the warden tells the user: only Claude jobs that need an OK and real breakages it can't fix. Empty = nothing to say.
 async function wardenConcerns(env, { canvas, audit }) {
   const c = [];
   const n = async (sql, ...b) => (await env.DB.prepare(sql).bind(...b).first())?.n || 0;
   if (canvas?.error) c.push(/HTTP 401/.test(canvas.error) ? "Canvas token expired, make a new one" : `Canvas check failed (${clip(canvas.error, 60)})`);
   const claude = await n("SELECT COUNT(*) AS n FROM jobs WHERE kind = 'claude_extract' AND status = 'pending'");
   if (claude) c.push(`${claude} file${claude > 1 ? "s" : ""} need your OK for Claude`);
-  const held = await n("SELECT COUNT(*) AS n FROM jobs WHERE kind = 'gemini_extract' AND status = 'pending'");
-  if (held) c.push(`${held} request${held > 1 ? "s look" : " looks"} redundant: keep or drop`);
-  const reviews = (await env.DB.prepare("SELECT k FROM state WHERE k LIKE 'review:%'").all()).results;
-  if (reviews.length) {
-    const g = [...new Set(reviews.map((r) => rootOf(r.k.slice(7))))].slice(0, 3).join(", ");
-    c.push(`${reviews.length} note${reviews.length > 1 ? "s need" : " needs"} your call (${g})`);
-  }
-  const stuck = await n("SELECT COUNT(*) AS n FROM state WHERE k LIKE 'conflict:%' AND updated < ?", new Date(Date.now() - 2 * STALE_DAYS * DAY).toISOString());
-  if (stuck) c.push(`${stuck} conflict${stuck > 1 ? "s" : ""} stuck for 2+ weeks`);
+  // Warden flags (unsettled notes, conflicts) never wait on the user: they show as "⚠ warden review" on the node itself.
   const broken = (await env.DB.prepare("SELECT result FROM jobs WHERE status = 'failed' AND kind IN ('gemini_extract','warden_task')").all()).results
     .map((r) => JSON.parse(r.result || "{}").error || "").filter((e) => e && !TRANSIENT_RE.test(e));
   if (broken.length) c.push(`${broken.length} job${broken.length > 1 ? "s" : ""} failing: ${clip(broken[0], 70)}`);
   if (audit?.error && !TRANSIENT_RE.test(audit.error)) c.push(`file audit failed (${clip(audit.error, 60)})`);
-  const cap = Number(env.NODE_CAP || 800);
-  const big = (await env.DB.prepare(`SELECT ${ROOT_SQL} AS root, COUNT(*) AS n FROM nodes WHERE type != 'stub' GROUP BY root HAVING n > ?`).bind(cap).all()).results;
-  if (big.length) c.push(`${big.map((b) => b.root).join(", ")} over the ${cap}-node cap`);
   return c.join(" · ");
 }
 
@@ -1324,7 +1321,7 @@ const TOOLS = [
   },
   {
     name: "request_job",
-    description: "Queue a file for extraction. kind gemini_extract (default): the hub fetches the file and Gemini indexes it; Gemini is free, so it runs on its own within 15 minutes unless the warden flags it. kind claude_extract: a Claude surface must read the file (uses the user's Claude limits), so it waits for the user's OK, then shows as 'Claude to-do' in get_brief. kind new_graph: waits for approval.",
+    description: "Queue a file for extraction. kind gemini_extract (default): the hub fetches the file and Gemini indexes it; Gemini is free, so it runs on its own within 15 minutes. kind claude_extract: a Claude surface must read the file (uses the user's Claude limits), so it waits for the user's OK, then shows as 'Claude to-do' in get_brief. kind new_graph: created right away.",
     inputSchema: { type: "object", properties: { kind: { type: "string", enum: ["gemini_extract", "claude_extract", "new_graph"] }, graph: { type: "string" }, source: { type: "object", properties: { id: { type: "string" }, title: { type: "string" }, url: { type: "string" }, canvas_file_id: { type: "string" }, detail: { type: "string", enum: ["summary", "full"], description: "full = index every question, example, definition and formula with hidden answers (more Gemini output, far richer graph)." } } }, note: { type: "string" }, ...BY }, required: ["source"] },
     run: (env, a, by) => requestJob(env, a, by),
   },

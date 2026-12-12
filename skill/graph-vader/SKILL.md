@@ -60,7 +60,7 @@ Don't re-list when the check is fresh (under 24 hours). It costs about 2,500 tok
 
 ## Claude to-do
 
-`get_brief` may list "Claude to-do (approved)": files the user OK'd for Claude to read (Gemini failed on them 4 times, or a chat asked for Claude). If you can read the file (course connector), do it when the user isn't mid-task. Index it like a full Gemini pass (every question, example, definition, formula and trap; answers in `answer`, never in `text`), then `push_extract` with the listed `source.id`. That push closes the job. Approving Gemini jobs is never needed; only Claude jobs and warden-flagged ones wait for the user.
+`get_brief` may list "Claude to-do (approved)": files the user OK'd for Claude to read (Gemini failed on them 4 times, or a chat asked for Claude). If you can read the file (course connector), do it when the user isn't mid-task. Index it like a full Gemini pass (every question, example, definition, formula and trap; answers in `answer`, never in `text`), then `push_extract` with the listed `source.id`. That push closes the job. Only Claude jobs wait for the user's OK; Gemini jobs, new graphs and warden fixes run on their own.
 
 ## Tutor rules the graph supports
 

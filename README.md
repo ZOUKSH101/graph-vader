@@ -19,7 +19,7 @@ Graph Vader is a shared memory for your AI assistants. It is an MCP server that 
 - **Statuses and version history.** Mark questions `done`, `attempted` or `open`. Every amend keeps the old text. Repeated slips are counted ("logged 3x"). Conflicting edits from two assistants are flagged and both versions are kept.
 - **Left-off notes.** A `<graph>/session/<topic>` progress node tells the next chat where you stopped.
 - **Freshness.** A query reports when the graph was last compared with its real source, so assistants know when to look for new files.
-- **Approval policy.** Gemini jobs auto-run (they are free). Claude jobs, new graphs and anything the warden flags wait for the user's OK, because they use Claude limits or change structure.
+- **Approval policy.** Only Claude jobs wait for the user's OK, because they spend Claude limits. Gemini jobs, new graphs and warden fixes run on their own; exact duplicate requests are dropped.
 - **Nightly data warden** (cron, UTC):
   - health checks on the database and queues;
   - review of queued requests (duplicates, files that will fail);
