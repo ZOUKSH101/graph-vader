@@ -11,6 +11,10 @@ setInterval(() => { if (Date.now() - last > IDLE_MIN * 60e3) process.exit(0); },
 const icon = fs.readFileSync(path.join(__dirname, "icon.png"));
 http.createServer(async (req, res) => {
   last = Date.now();
+  // Only this machine's own dashboard may use the key: block other websites (Origin / Sec-Fetch-Site) and DNS rebinding (Host).
+  const host = String(req.headers.host || ""), origin = req.headers.origin, site = req.headers["sec-fetch-site"];
+  const local = [`127.0.0.1:${PORT}`, `localhost:${PORT}`];
+  if (!local.includes(host) || (origin && !local.map((h) => "http://" + h).includes(origin)) || (site && !["same-origin", "none"].includes(site))) { res.writeHead(403); return res.end("Forbidden"); }
   try {
     if (req.url === "/api/ping") return res.end("ok");
     if (req.url === "/favicon.png") { res.writeHead(200, { "Content-Type": "image/png" }); return res.end(icon); }
