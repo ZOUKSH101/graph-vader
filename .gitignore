@@ -1,0 +1,7 @@
+node_modules/
+.wrangler/
+.dev.vars*
+*.dpapi
+connector-url.txt
+dashboard-url.txt
+test/*-result.txt

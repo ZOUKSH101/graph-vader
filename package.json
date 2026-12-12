@@ -1,0 +1,16 @@
+{
+  "name": "graph-vader",
+  "version": "1.0.0",
+  "description": "Shared-memory MCP server on Cloudflare Workers + D1 that several AI assistants read and write.",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --local --port 8798",
+    "deploy": "wrangler deploy",
+    "test": "node test/smoke.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "4.141.0"
+  }
+}

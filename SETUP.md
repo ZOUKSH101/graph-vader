@@ -1,0 +1,114 @@
+# Setup
+
+Everything below works on macOS, Linux and Windows. You need a free Cloudflare account. A Gemini API key is optional.
+
+## 1. Install
+
+Install Node.js 20 or newer, then in this folder:
+
+```bash
+npm install
+npx wrangler login
+```
+
+`wrangler login` opens a browser window to authorize your Cloudflare account.
+
+## 2. Create the database
+
+```bash
+npx wrangler d1 create graph-vader
+```
+
+Copy the `database_id` it prints into `wrangler.toml` (replace `REPLACE_WITH_YOUR_D1_ID`). Then create the tables:
+
+```bash
+npx wrangler d1 execute graph-vader --remote --file schema.sql
+```
+
+## 3. Set secrets
+
+Generate a random URL key (this is the secret in your connector URL):
+
+```bash
+node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"
+```
+
+Then store it. Wrangler asks for the value; paste it at the prompt:
+
+```bash
+npx wrangler secret put URL_KEY
+```
+
+Keep a copy in a password manager; you need it to build the connector URL.
+
+Optional secrets (each is only asked for by the feature that uses it):
+
+```bash
+npx wrangler secret put GEMINI_API_KEY      # Gemini extraction jobs (get a free key at aistudio.google.com)
+npx wrangler secret put WARDEN_GEMINI_KEY   # second key for retries and the nightly file audit
+npx wrangler secret put CANVAS_TOKEN        # Canvas new-file check and fetching Canvas files by id
+```
+
+`WARDEN_GEMINI_KEY` must come from a **separate Google Cloud project** than `GEMINI_API_KEY`, because Gemini quotas are counted per project. If you use Canvas, also set `CANVAS_BASE_URL` in `wrangler.toml` to your school's address (for example `https://myschool.instructure.com`); a token comes from Canvas under Account > Settings > New Access Token.
+
+## 4. Deploy
+
+```bash
+npx wrangler deploy
+```
+
+Wrangler prints your worker address, `https://graph-vader.<your-subdomain>.workers.dev`. Check it:
+
+```bash
+curl https://graph-vader.<your-subdomain>.workers.dev/health
+```
+
+Your connector URL is `https://graph-vader.<your-subdomain>.workers.dev/mcp/<URL_KEY>` and your dashboard is `.../ui/<URL_KEY>`. The three cron triggers in `wrangler.toml` are registered by the deploy.
+
+## 5. Connect your assistants
+
+See [CONNECT.md](CONNECT.md) for claude.ai, Claude Code, ChatGPT and other MCP clients, and `skill/` for the Claude skill and ChatGPT instructions.
+
+## 6. Import an existing graphify graph (optional)
+
+If you use graphify-style `graph.json` files for a codebase, import one as a curated layer (an overview, one node per area, the most connected code nodes and document notes):
+
+```bash
+GRAPH_VADER_API="https://<your-worker>.workers.dev/api/<URL_KEY>" \
+  node scripts/import-graphify.mjs path/to/graph.json myproject "My project" --dry
+```
+
+Drop `--dry` to push for real. On Windows PowerShell set `$env:GRAPH_VADER_API` first. With the desktop app running, the variable is not needed.
+
+## 7. Local development
+
+Create the local database once, and give the dev server a throwaway key in a git-ignored `.dev.vars` file:
+
+```bash
+npx wrangler d1 execute graph-vader --local --file schema.sql
+echo "URL_KEY=devkey-local-test-0001" > .dev.vars
+npm run dev                  # worker on http://localhost:8798
+```
+
+In a second terminal run the suites (they default to port 8798 and that key):
+
+```bash
+node test/smoke.mjs
+node test/stress.mjs
+```
+
+`bash test/dev.sh` starts the server with that key without a `.dev.vars` file, and `bash test/fresh.sh` wipes the local database and restarts it. See [TESTING.md](TESTING.md). To test the Gemini path locally, put `GEMINI_API_KEY` in your environment (or `.dev.vars`) and pass a public PDF: `node test/smoke.mjs --gemini <pdfUrl>`.
+
+## Windows helpers (optional)
+
+PowerShell scripts wrap the steps above for Windows users and store the URL key encrypted for your Windows account:
+
+| Script | Purpose |
+|---|---|
+| `scripts\deploy.ps1` | Login check, database, schema, deploy, key; writes the connector URL to `%USERPROFILE%\.graph-vader\connector-url.txt`. |
+| `scripts\set-secrets.ps1` | `-Gemini`, `-Canvas`, `-RotateKey`, with hidden prompts. |
+| `scripts\register-task.ps1` | Scheduled tasks for a daily brief notification and optional clustering. |
+| `scripts\runner.mjs` | Laptop runner: `brief`, `cluster`, `status`, `open`. |
+| `app\install-shortcuts.ps1` | Start menu and desktop shortcuts for the desktop app (Edge app window; key file in `%USERPROFILE%\.graph-vader\`). |
+
+Run them with `powershell -ExecutionPolicy Bypass -File scripts\deploy.ps1`. The connector URL file is a secret: never commit it.

@@ -1,0 +1,41 @@
+{
+  "extracts": [
+    {
+      "source": { "canvas_file_id": 1001, "title": "Lecture 1" },
+      "items": [
+        { "key": "math101/chain-rule", "type": "formula", "text": "Chain rule: d/dx f(g(x)) = f'(g(x)) * g'(x). Differentiate the outer function, keep the inner one, then multiply by the derivative of the inner function.", "pages": "2-3", "links": ["math101/product-rule", "math101/derivative-definition"] },
+        { "key": "math101/product-rule", "type": "formula", "text": "Product rule: (uv)' = u'v + uv'. Used when two functions of x are multiplied.", "pages": "4", "links": ["math101/chain-rule"] },
+        { "key": "math101/derivative-definition", "type": "definition", "text": "The derivative f'(a) is the limit of (f(a+h) - f(a)) / h as h tends to 0, the slope of the tangent line at a.", "pages": "1", "links": ["math101/chain-rule"] },
+        { "key": "math101/l1-3", "type": "question", "text": "L1 #3: Differentiate sin(x squared) with respect to x.", "answer": "2x cos(x squared)", "pages": "5", "links": ["math101/chain-rule"] },
+        { "key": "math101/l1-4", "type": "question", "text": "L1 #4: Differentiate x e^x.", "answer": "e^x (1 + x)", "pages": "5", "links": ["math101/product-rule"] },
+        { "key": "math101/l1-ex1", "type": "example", "text": "Worked example: d/dx (x^2 + 1)^5 = 5 (x^2 + 1)^4 * 2x = 10x (x^2 + 1)^4. Outer power rule, then multiply by the inner derivative.", "pages": "3", "links": ["math101/chain-rule"] },
+        { "key": "math101/slip-forgot-inner", "type": "slip", "text": "Slip: forgot to multiply by the inner derivative when applying the chain rule to sin(2x).", "links": ["math101/chain-rule"] },
+        { "key": "math101/trap-power-zero", "type": "trap", "text": "Trap: the derivative of a constant is 0, not 1, so d/dx 7 = 0.", "pages": "2" }
+      ]
+    },
+    {
+      "source": { "canvas_file_id": 1002, "title": "Lecture 2" },
+      "items": [
+        { "key": "math101/integration-by-parts", "type": "formula", "text": "Integration by parts: integral of u dv = uv - integral of v du. Choose u so that du is simpler than u; the LIATE order is a useful guide.", "pages": "2-4", "links": ["math101/product-rule"] },
+        { "key": "math101/substitution", "type": "method", "text": "Substitution: set u = g(x), replace g'(x) dx by du, integrate in u, then substitute back. Change the limits too for definite integrals.", "pages": "5-6", "links": ["math101/chain-rule"] },
+        { "key": "math101/fundamental-theorem", "type": "definition", "text": "Fundamental theorem of calculus: the integral of f from a to b equals F(b) - F(a), where F' = f.", "pages": "1", "links": ["math101/derivative-definition"] },
+        { "key": "math101/l2-2", "type": "question", "text": "L2 #2: Evaluate the integral of x e^x dx.", "answer": "e^x (x - 1) + C", "pages": "7", "links": ["math101/integration-by-parts"] },
+        { "key": "math101/l2-5", "type": "question", "text": "L2 #5: Evaluate the integral of 2x cos(x squared) dx.", "answer": "sin(x squared) + C", "pages": "7", "links": ["math101/substitution"] },
+        { "key": "math101/l2-ex2", "type": "example", "text": "Worked example: integral from 0 to 1 of x e^x dx using parts with u = x and dv = e^x dx gives 1.", "pages": "4", "links": ["math101/integration-by-parts"] },
+        { "key": "math101/slip-limits-substitution", "type": "slip", "text": "Slip: forgot to change the limits of integration after a substitution in a definite integral.", "links": ["math101/substitution"] },
+        { "key": "math101/trap-constant", "type": "trap", "text": "Trap: an indefinite integral needs the constant of integration + C.", "pages": "6" }
+      ]
+    }
+  ],
+  "amends": [
+    { "key": "math101/syllabus-scope", "fix": "Lecture 1 covers differentiation rules; Lecture 2 covers integration techniques (parts and substitution).", "why": "Clarified the scope of the first two lectures." },
+    { "key": "math101/slip-forgot-inner", "fix": "Forgot the inner derivative: d/dx sin(2x) = 2 cos(2x), not cos(2x). Always multiply by the inner derivative.", "why": "Recorded from a practice session on 12-10." },
+    { "key": "math101/slip-limits-substitution", "fix": "After u-substitution, convert the limits to u-values or switch back to x before evaluating.", "why": "Recorded from a practice session on 12-11." }
+  ],
+  "queries": [
+    { "q": "What is the chain rule and which lecture pages cover it?", "checks": ["f'(g(x))", "multiply by the derivative of the inner", "2-3"] },
+    { "q": "Give me the question on integrating x e^x, with its answer.", "checks": ["x e^x", "e^x (x - 1) + C", "L2 #2"] },
+    { "q": "What slips have I repeated in calculus?", "checks": ["inner derivative", "limits"] }
+  ],
+  "current_cost_tokens": 40000
+}
