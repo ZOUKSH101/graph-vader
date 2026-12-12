@@ -25,7 +25,23 @@ Copy the `database_id` it prints into `wrangler.toml` (replace `REPLACE_WITH_YOU
 npx wrangler d1 execute graph-vader --remote --file schema.sql
 ```
 
-## 3. Set secrets
+## 3. Deploy
+
+```bash
+npx wrangler deploy
+```
+
+Wrangler prints your worker address, `https://graph-vader.<your-subdomain>.workers.dev`. Check it:
+
+```bash
+curl https://graph-vader.<your-subdomain>.workers.dev/health
+```
+
+The three cron triggers in `wrangler.toml` are registered by the deploy. Deploy first so the secrets in the next step attach to an existing worker.
+
+`wrangler.toml` binds the worker to itself (`SELF`) so every queued job runs in a fresh invocation (the free plan allows about 50 outbound calls per invocation). If your first deploy rejects that binding because the worker doesn't exist yet, comment out the `[[services]]` block, deploy, uncomment it and deploy again. Without it the hub still works; it just runs jobs in place.
+
+## 4. Set secrets
 
 Generate a random URL key (this is the secret in your connector URL):
 
@@ -41,6 +57,8 @@ npx wrangler secret put URL_KEY
 
 Keep a copy in a password manager; you need it to build the connector URL.
 
+Your connector URL is `https://graph-vader.<your-subdomain>.workers.dev/mcp/<URL_KEY>` and your dashboard is `.../ui/<URL_KEY>`. Treat both like passwords.
+
 Optional secrets (each is only asked for by the feature that uses it):
 
 ```bash
@@ -50,20 +68,6 @@ npx wrangler secret put CANVAS_TOKEN        # Canvas new-file check and fetching
 ```
 
 `WARDEN_GEMINI_KEY` must come from a **separate Google Cloud project** than `GEMINI_API_KEY`, because Gemini quotas are counted per project. If you use Canvas, also set `CANVAS_BASE_URL` in `wrangler.toml` to your school's address (for example `https://myschool.instructure.com`); a token comes from Canvas under Account > Settings > New Access Token.
-
-## 4. Deploy
-
-```bash
-npx wrangler deploy
-```
-
-Wrangler prints your worker address, `https://graph-vader.<your-subdomain>.workers.dev`. Check it:
-
-```bash
-curl https://graph-vader.<your-subdomain>.workers.dev/health
-```
-
-Your connector URL is `https://graph-vader.<your-subdomain>.workers.dev/mcp/<URL_KEY>` and your dashboard is `.../ui/<URL_KEY>`. The three cron triggers in `wrangler.toml` are registered by the deploy.
 
 ## 5. Connect your assistants
 
@@ -112,4 +116,4 @@ PowerShell scripts wrap the steps above for Windows users and store the URL key 
 | `scripts\runner.mjs` | Laptop runner: `brief`, `cluster`, `status`, `open`. |
 | `app\install-shortcuts.ps1` | Start menu and desktop shortcuts for the desktop app (Edge app window; key file in `%USERPROFILE%\.graph-vader\`). |
 
-Run them with `powershell -ExecutionPolicy Bypass -File scripts\deploy.ps1`. The connector URL file is a secret: never commit it.
+Run them with `powershell -ExecutionPolicy Bypass -File scripts\deploy.ps1`. The key is stored only in `key.dpapi` (encrypted for your Windows account); the URL text files hold `<URL_KEY>` placeholders, so nothing secret is written in plain text.

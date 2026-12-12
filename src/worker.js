@@ -1262,7 +1262,7 @@ const INSTRUCTIONS =
   "Before re-reading a document or re-deriving context, call query; it returns a few curated nodes with sources for a few hundred tokens. " +
   "After you process a new file or reach a decision, call push_extract with only what is worth keeping (one item per concept, key = '<graph>/<kebab-slug>'; reuse an existing key when the concept already exists). " +
   "When the user corrects something or you find a missed detail, call amend; it replaces the node and keeps history. " +
-  "For a scanned file that no model has read, call request_job with source.url or source.canvas_file_id; the hub runs Gemini on it after the user approves. " +
+  "For a scanned file that no model has read, call request_job with source.url or source.canvas_file_id; the hub runs Gemini on it on its own within 15 minutes (free). Use kind claude_extract only when a Claude surface must read it; those wait for the user's OK. " +
   "get_brief shows what was added and what waits for approval; approve and skip act on it. set_state and get_state hold small shared state such as deadlines, progress or limits. " +
   "New material: when a query says the source check is stale (over 24 h) or the user asks about new lectures, list the course's files once with the course connector, compare with list_sources, request_job each new file, then set_state k='checked:<graph>' v=<date>. Do not re-list when the check is fresh. " +
   "When a study or work session ends, amend '<graph>/session/<topic>' (type progress) with where you left off; when a question is finished, set its status (done, attempted, open). " +
@@ -1327,7 +1327,7 @@ const TOOLS = [
   },
   {
     name: "get_brief",
-    description: "The short daily brief: what was added, what needs approval (Claude jobs and warden-flagged ones, with ids), the Gemini queue, the Claude to-do list (approved Claude jobs to do now: read the file, push_extract with that source.id), the warden's report, failed jobs and the user's Claude limits.",
+    description: "The short daily brief: what was added, Claude jobs that need the user's OK (with ids), the Claude to-do list (approved Claude jobs to do now: read the file, then push_extract with its source.id), anything the warden can't fix itself, real failures, and the user's Claude limits.",
     inputSchema: { type: "object", properties: { mark_seen: { type: "boolean", description: "Set true when you are delivering the brief to the user." }, ...BY } },
     run: (env, a, by) => getBrief(env, a, by),
   },

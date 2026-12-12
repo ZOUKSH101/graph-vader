@@ -40,8 +40,8 @@ npm install
 npx wrangler login
 npx wrangler d1 create graph-vader        # copy the id into wrangler.toml
 npx wrangler d1 execute graph-vader --remote --file schema.sql
-npx wrangler secret put URL_KEY           # a long random string
 npx wrangler deploy
+npx wrangler secret put URL_KEY           # a long random string (see SETUP.md)
 ```
 
 Then add `https://<your-worker>.workers.dev/mcp/<URL_KEY>` as a connector in your assistants ([CONNECT.md](CONNECT.md)).
