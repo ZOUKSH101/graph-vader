@@ -9,10 +9,10 @@ database_name = "graph-vader"
 # Put the id printed by `npx wrangler d1 create graph-vader` here (local dev ignores it).
 database_id = "REPLACE_WITH_YOUR_D1_ID"
 
-# Nightly data warden: 01:30 UTC (checks, optional Canvas new-file check, repairs); 01:45 UTC = the one file audit.
-# Every 15 min (UTC cron, so just a rolling interval): run the Gemini queue. Each cron is its own invocation, with its own subrequest budget.
+# One cron trigger: every 15 min the worker runs the Gemini queue, and at 01:30 / 01:45 UTC the nightly warden
+# and file audit (decided inside the worker). Cloudflare's free plan allows 5 cron triggers per account in total.
 [triggers]
-crons = ["30 1 * * *", "45 1 * * *", "*/15 * * * *"]
+crons = ["*/15 * * * *"]
 
 # The worker calls itself so each job runs in a fresh invocation (free plan: ~50 outbound calls each).
 [[services]]

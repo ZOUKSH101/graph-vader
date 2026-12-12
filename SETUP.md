@@ -8,10 +8,11 @@ Install Node.js 20 or newer, then in this folder:
 
 ```bash
 npm install
+npx wrangler whoami     # already logged in? skip the next line
 npx wrangler login
 ```
 
-`wrangler login` opens a browser window to authorize your Cloudflare account.
+`wrangler login` opens a browser window to authorize your Cloudflare account. `npm install` may print `npm audit` findings and install-script notices for esbuild and workerd (wrangler's own dependencies); they don't affect setup and need no action.
 
 ## 2. Create the database
 
@@ -19,7 +20,7 @@ npx wrangler login
 npx wrangler d1 create graph-vader
 ```
 
-Copy the `database_id` it prints into `wrangler.toml` (replace `REPLACE_WITH_YOUR_D1_ID`). Then create the tables:
+Wrangler prints a `[[d1_databases]]` snippet. Copy **only the `database_id`** into `wrangler.toml` (replace `REPLACE_WITH_YOUR_D1_ID`) and keep the existing `binding = "DB"` line; the code expects `DB`. Then create the tables:
 
 ```bash
 npx wrangler d1 execute graph-vader --remote --file schema.sql
@@ -31,15 +32,17 @@ npx wrangler d1 execute graph-vader --remote --file schema.sql
 npx wrangler deploy
 ```
 
-Wrangler prints your worker address, `https://graph-vader.<your-subdomain>.workers.dev`. Check it:
+Wrangler prints your worker address, `https://graph-vader.<your-subdomain>.workers.dev` (your subdomain is your Cloudflare account's workers.dev name; copy the whole URL from the deploy output). Check it:
 
 ```bash
 curl https://graph-vader.<your-subdomain>.workers.dev/health
 ```
 
-The three cron triggers in `wrangler.toml` are registered by the deploy. Deploy first so the secrets in the next step attach to an existing worker.
+Deploy first so the secrets in the next step attach to an existing worker.
 
-`wrangler.toml` binds the worker to itself (`SELF`) so every queued job runs in a fresh invocation (the free plan allows about 50 outbound calls per invocation). If your first deploy rejects that binding because the worker doesn't exist yet, comment out the `[[services]]` block, deploy, uncomment it and deploy again. Without it the hub still works; it just runs jobs in place.
+The deploy registers **one cron trigger** (every 15 minutes). It drives everything automatic: the Gemini queue, retries, and the nightly warden at 01:30 / 01:45 UTC. Cloudflare's free plan allows **5 cron triggers per account, shared by all your workers**. If the deploy fails with "Workers Free limit of 5 cron triggers", free one up on another worker (or upgrade); without the trigger the hub still answers queries and accepts pushes, but queued jobs only run when you call `approve`.
+
+`wrangler.toml` also binds the worker to itself (`SELF`) so every queued job runs in a fresh invocation (the free plan allows about 50 outbound calls per invocation). This works on the first deploy. If your account ever rejects it, comment out the `[[services]]` block; the hub then runs jobs in place.
 
 ## 4. Set secrets
 
@@ -49,13 +52,13 @@ Generate a random URL key (this is the secret in your connector URL):
 node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"
 ```
 
-Then store it. Wrangler asks for the value; paste it at the prompt:
+Save the printed value in a password manager first (you need it to build the connector URL), then store it. Wrangler asks for the value; paste it at the prompt:
 
 ```bash
 npx wrangler secret put URL_KEY
 ```
 
-Keep a copy in a password manager; you need it to build the connector URL.
+In a script, pipe it instead: `printf '%s' "$KEY" | npx wrangler secret put URL_KEY` (same for the secrets below).
 
 Your connector URL is `https://graph-vader.<your-subdomain>.workers.dev/mcp/<URL_KEY>` and your dashboard is `.../ui/<URL_KEY>`. Treat both like passwords.
 
@@ -67,7 +70,9 @@ npx wrangler secret put WARDEN_GEMINI_KEY   # second key for retries and the nig
 npx wrangler secret put CANVAS_TOKEN        # Canvas new-file check and fetching Canvas files by id
 ```
 
-`WARDEN_GEMINI_KEY` must come from a **separate Google Cloud project** than `GEMINI_API_KEY`, because Gemini quotas are counted per project. If you use Canvas, also set `CANVAS_BASE_URL` in `wrangler.toml` to your school's address (for example `https://myschool.instructure.com`); a token comes from Canvas under Account > Settings > New Access Token.
+`WARDEN_GEMINI_KEY` must come from a **separate Google Cloud project** than `GEMINI_API_KEY`, because Gemini quotas are counted per project. If you use Canvas, also set `CANVAS_BASE_URL` in `wrangler.toml` to your school's address (for example `https://myschool.instructure.com`) and deploy again; a token comes from Canvas under Account > Settings > New Access Token. Without `CANVAS_TOKEN` the placeholder address is never used, so you can leave it.
+
+To check a Gemini job end to end, queue a PDF from a host that allows automated downloads (some sites, like w3.org, return 403 to Cloudflare Workers; the job then fails with "could not fetch").
 
 ## 5. Connect your assistants
 

@@ -9,7 +9,7 @@ Graph Vader is a shared memory for your AI assistants. It is an MCP server that 
  other MCP ───┤                          │  nodes · edges · sources │    (extraction,
  dashboard ───┘                          │  jobs · state · history  │     warden audit)
                                          └──────────────────────────┘
-                                              ▲ cron: queue every 15 min, warden nightly
+                                              ▲ one cron: queue every 15 min, warden nightly
 ```
 
 ## Features
@@ -27,7 +27,7 @@ Graph Vader is a shared memory for your AI assistants. It is an MCP server that 
   - an optional Canvas new-file check (runs only when `CANVAS_TOKEN` is set);
   - repair tasks for question nodes with a missing answer, unresolved conflicts and empty stub nodes;
   - a daily file audit: it re-reads one source file and compares it with what the graph holds.
-- **Escalation.** After 4 failed Gemini attempts a file is offered to Claude as a to-do instead of failing silently.
+- **Escalation.** Temporary errors (quota, timeouts) are retried; after 4 failed attempts, or at once for a permanent error such as a file the hub can't download, the file becomes a Claude to-do for the user to approve instead of failing silently.
 - **Dashboard.** A graph view, approvals, activity per assistant and warden results at `/ui/<URL_KEY>`.
 - **Optional Windows desktop app** (`app/`): an Edge app window with a taskbar icon that proxies the dashboard locally, so the secret key never appears in a shortcut.
 
@@ -67,7 +67,7 @@ Then add `https://<your-worker>.workers.dev/mcp/<URL_KEY>` as a connector in you
 
 Graph Vader is designed to run for free:
 
-- **Cloudflare** Workers and D1 free tier (cron triggers included) is plenty for a personal graph.
+- **Cloudflare** Workers and D1 free tier is plenty for a personal graph. Graph Vader uses 1 of the 5 cron triggers the free plan allows per account.
 - **Gemini** free tier covers extraction and the warden audit. If a quota is hit the job is retried later.
 - No other paid services are involved. Your assistants' own usage is whatever you already pay for; Graph Vader lowers it by answering from the graph instead of re-reading files.
 

@@ -33,12 +33,13 @@ export default {
     }
     return new Response("Not found", { status: 404 });
   },
-  // Crons in wrangler.toml. Nightly: the data warden (health checks, request review, retries, one file audit).
-  // Hourly: run jobs the warden auto-approved.
+  // One cron trigger (every 15 min; the free plan allows 5 per account, shared by all workers). Each firing is its own
+  // invocation. 01:30 UTC: the data warden (checks, Canvas, repairs). 01:45 UTC: the one file audit. Every firing: the Gemini queue.
   async scheduled(event, env, ctx) {
     const fail = (e) => logEvent(env, "warden", "warden", "failed: " + String(e.message || e));
-    const jobs = { "30 1 * * *": () => runWarden(env, { audit: false }, "warden"), "45 1 * * *": () => runWarden(env, { canvas: false, repairs: false }, "warden") };
-    ctx.waitUntil((jobs[event.cron] || (() => drainQueue(env)))().catch(fail));
+    const t = new Date(event.scheduledTime || Date.now()), hm = t.getUTCHours() * 60 + t.getUTCMinutes();
+    const run = hm === 90 ? () => runWarden(env, { audit: false }, "warden") : hm === 105 ? () => runWarden(env, { canvas: false, repairs: false }, "warden") : () => drainQueue(env);
+    ctx.waitUntil(run().catch(fail));
   },
 };
 
