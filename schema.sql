@@ -92,3 +92,9 @@ CREATE TABLE IF NOT EXISTS events (
   summary TEXT
 );
 CREATE INDEX IF NOT EXISTS events_at ON events(at);
+
+-- Indexes added after a read audit (D1 bills rows read): brief "Added", source lookups, type filters.
+CREATE INDEX IF NOT EXISTS sources_added ON sources(added);
+CREATE INDEX IF NOT EXISTS sources_sid ON sources(source_id);
+CREATE INDEX IF NOT EXISTS sources_title ON sources(lower(title));
+CREATE INDEX IF NOT EXISTS nodes_type ON nodes(type);

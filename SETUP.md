@@ -122,3 +122,14 @@ PowerShell scripts wrap the steps above for Windows users and store the URL key 
 | `app\install-shortcuts.ps1` | Start menu and desktop shortcuts for the desktop app (Edge app window; key file in `%USERPROFILE%\.graph-vader\`). |
 
 Run them with `powershell -ExecutionPolicy Bypass -File scripts\deploy.ps1`. The key is stored only in `key.dpapi` (encrypted for your Windows account); the URL text files hold `<URL_KEY>` placeholders, so nothing secret is written in plain text.
+
+## Upgrading an existing install
+
+If you deployed before the read-efficiency update, run the migration once, then deploy:
+
+```bash
+npx wrangler d1 execute graph-vader --remote --file migrations/0002-read-efficiency.sql
+npx wrangler deploy
+```
+
+It adds indexes and rebuilds the search index so writes stop scanning whole tables (D1 bills rows read; the free plan allows 5 million a day).

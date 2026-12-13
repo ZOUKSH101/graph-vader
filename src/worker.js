@@ -96,8 +96,9 @@ async function inChunks(env, sqlFn, values, size = 80) {
 
 function ftsStmts(env, key, type, text, graph) {
   return [
-    env.DB.prepare("DELETE FROM nodes_fts WHERE key = ?").bind(key),
-    env.DB.prepare("INSERT INTO nodes_fts (key, type, text, graph) VALUES (?, ?, ?, ?)").bind(key, type, text, graph),
+    // Address the search row by the node's rowid: deleting by key would scan the whole FTS table on every write.
+    env.DB.prepare("DELETE FROM nodes_fts WHERE rowid = (SELECT rowid FROM nodes WHERE key = ?)").bind(key),
+    env.DB.prepare("INSERT INTO nodes_fts (rowid, key, type, text, graph) VALUES ((SELECT rowid FROM nodes WHERE key = ?), ?, ?, ?, ?)").bind(key, key, type, text, graph),
   ];
 }
 
@@ -161,12 +162,12 @@ async function freshness(env, graph) {
   return `Source check for ${root}: ${when}. If you have the course connector, list its files once, compare with list_sources, request_job any new file, then set_state k="checked:${root}".`;
 }
 async function latestSources(env, graph) {
-  const rows = (await env.DB.prepare(`SELECT s.title AS title, MAX(s.added) AS added FROM sources s JOIN nodes n ON n.key = s.key${graph ? " WHERE n.graph = ? OR n.graph LIKE ?" : ""} GROUP BY s.source_id ORDER BY added DESC LIMIT 2`).bind(...(graph ? [graph, graph + "/%"] : [])).all()).results;
+  const rows = (await env.DB.prepare(`SELECT s.title AS title, MAX(s.added) AS added FROM sources s JOIN nodes n ON n.key = s.key${graph ? " WHERE n.graph = ? OR (n.graph > ? AND n.graph < ?)" : ""} GROUP BY s.source_id ORDER BY added DESC LIMIT 2`).bind(...(graph ? [graph, graph + "/", graph + "0"] : [])).all()).results;
   return rows.length ? `Latest sources${graph ? " in " + graph : ""}: ` + rows.map((r) => `${r.title} (added ${String(r.added).slice(0, 10)})`).join(", ") : "";
 }
 // When nothing matches, return a small overview instead of nothing: open items, recent nodes, most connected nodes.
 async function overview(env, graph, k) {
-  const g = graph ? " AND (n.graph = ? OR n.graph LIKE ?)" : "", b = graph ? [graph, graph + "/%"] : [];
+  const g = graph ? " AND (n.graph = ? OR (n.graph > ? AND n.graph < ?))" : "", b = graph ? [graph, graph + "/", graph + "0"] : [];
   const open = (await env.DB.prepare(`SELECT n.key, n.type, n.text, (SELECT v FROM state WHERE k = 'status:' || n.key) AS st FROM nodes n WHERE n.type != 'stub' AND (n.type IN ('progress','session','open') OR EXISTS (SELECT 1 FROM state st WHERE st.k = 'status:' || n.key AND st.v NOT IN ('done','solved')) OR n.key LIKE '%/session/%')${g} ORDER BY n.updated DESC LIMIT 3`).bind(...b).all()).results;
   const recent = (await env.DB.prepare(`SELECT n.key, n.type, n.text FROM nodes n WHERE n.type != 'stub'${g} ORDER BY n.updated DESC LIMIT 3`).bind(...b).all()).results;
   const hub = (await env.DB.prepare(`SELECT n.key, n.type, n.text, (SELECT COUNT(*) FROM edges e WHERE e.a = n.key OR e.b = n.key) AS deg FROM nodes n WHERE n.type != 'stub'${g} ORDER BY deg DESC, n.updated DESC LIMIT ?`).bind(...b, k).all()).results;
@@ -176,13 +177,13 @@ async function overview(env, graph, k) {
 
 // "Where we left off": progress/session nodes, newest first, with who wrote them.
 async function leftOff(env, graph) {
-  const g = graph ? " AND (graph = ? OR graph LIKE ?)" : "", b = graph ? [graph, graph + "/%"] : [];
+  const g = graph ? " AND (graph = ? OR (graph > ? AND graph < ?))" : "", b = graph ? [graph, graph + "/", graph + "0"] : [];
   const rows = (await env.DB.prepare(`SELECT key, text, by, updated FROM nodes WHERE type != 'stub' AND (type IN ('progress','session') OR key LIKE '%/session/%')${g} ORDER BY updated DESC LIMIT 2`).bind(...b).all()).results;
   return rows.length ? "Where you left off:\n" + rows.map((r) => `[${r.key}] ${clip(r.text, 160)} · ${r.by} ${String(r.updated).slice(0, 16).replace("T", " ")}`).join("\n") : "";
 }
 // Progress over question-like nodes: no status recorded = not started.
 async function progressSummary(env, graph) {
-  const g = graph ? " AND (n.graph = ? OR n.graph LIKE ?)" : "", b = graph ? [graph, graph + "/%"] : [];
+  const g = graph ? " AND (n.graph = ? OR (n.graph > ? AND n.graph < ?))" : "", b = graph ? [graph, graph + "/", graph + "0"] : [];
   const rows = (await env.DB.prepare(`SELECT n.key, COALESCE((SELECT v FROM state WHERE k = 'status:' || n.key), 'not started') AS st FROM nodes n WHERE n.type IN (${QTYPES.map(() => "?").join(",")})${g}`).bind(...QTYPES, ...b).all()).results;
   if (!rows.length) return "";
   const by = {};
@@ -191,7 +192,11 @@ async function progressSummary(env, graph) {
 }
 
 async function logEvent(env, by, tool, summary) {
-  await env.DB.prepare("INSERT INTO events (at, by, tool, summary) VALUES (?, ?, ?, ?)").bind(now(), by, tool, clip(summary, 300)).run();
+  const t = now();
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO events (at, by, tool, summary) VALUES (?, ?, ?, ?)").bind(t, by, tool, clip(summary, 300)),
+    upsertState(env, "touched:" + (by || "unknown"), t, t, by),
+  ]);
 }
 
 // ---------- core operations (shared by MCP tools and the JSON API) ----------
@@ -290,6 +295,7 @@ export async function pushExtract(env, a, by) {
   // A push from a surface that read the file itself fulfils any queued or failed Gemini job for the same source,
   // so the nightly retry never spends Gemini on a file that is already in. Gemini's own pushes are skipped here.
   if (by !== "gemini" && by !== "warden") stmts.push(env.DB.prepare("UPDATE jobs SET status = 'done', updated = ?, result = ? WHERE kind IN ('gemini_extract','claude_extract') AND json_extract(source, '$.id') = ? AND status IN ('pending','failed','approved')").bind(t, JSON.stringify({ fulfilled_by: by, items: rows.length, gemini_calls: 0 }), sid));
+  stmts.push(env.DB.prepare("DELETE FROM state WHERE k = 'cache:graphs'"));
   for (let i = 0; i < stmts.length; i += 90) await env.DB.batch(stmts.slice(i, i + 90));
   const graphs = [...new Set(rows.map((r) => r.graph))];
   await logEvent(env, by, "push_extract", `${title}: +${added} new, ${linked} linked`);
@@ -340,6 +346,7 @@ export async function amend(env, a, by) {
     const lk = normKey(l, graph);
     if (lk !== key) stmts.push(env.DB.prepare("INSERT OR IGNORE INTO edges (a, b) VALUES (?, ?)").bind(key, lk));
   }
+  stmts.push(env.DB.prepare("DELETE FROM state WHERE k = 'cache:graphs'"));
   await env.DB.batch(stmts);
   await logEvent(env, by, "amend", `${key}${a.why ? ": " + a.why : ""}`);
   return { key, status: cur ? "replaced (old version kept in history)" : "created", type, conflict: conflict ? "flagged: a different surface set another value this week; both versions are kept and shown on read" : undefined };
@@ -370,7 +377,7 @@ export async function query(env, a, by) {
   const binds = graph ? [match, graph, graph + "/%"] : [match];
   let rows = (await env.DB.prepare(sql).bind(...binds).all()).results;
   if (slipHint) {
-    const extra = (await env.DB.prepare("SELECT key, type, text, graph, 0 AS r FROM nodes WHERE type IN ('slip','trap','mistake')" + (graph ? " AND (graph = ? OR graph LIKE ?)" : "") + " LIMIT 30").bind(...(graph ? [graph, graph + "/%"] : [])).all()).results;
+    const extra = (await env.DB.prepare("SELECT key, type, text, graph, 0 AS r FROM nodes WHERE type IN ('slip','trap','mistake')" + (graph ? " AND (graph = ? OR (graph > ? AND graph < ?))" : "") + " LIMIT 30").bind(...(graph ? [graph, graph + "/", graph + "0"] : [])).all()).results;
     const have = new Set(rows.map((r) => r.key));
     rows = rows.concat(extra.filter((r) => !have.has(r.key)));
   }
@@ -442,14 +449,20 @@ export async function getNodes(env, a) {
 
 export async function listSources(env, a) {
   const g = normGraph(a.graph);
-  const rows = (await env.DB.prepare(`SELECT s.source_id AS id, s.title AS title, COUNT(*) AS items, MAX(s.added) AS added, (SELECT status FROM ledger l WHERE l.source_id = s.source_id) AS status FROM sources s JOIN nodes n ON n.key = s.key${g ? " WHERE n.graph = ? OR n.graph LIKE ?" : ""} GROUP BY s.source_id ORDER BY added DESC LIMIT 200`).bind(...(g ? [g, g + "/%"] : [])).all()).results;
-  const pending = (await env.DB.prepare("SELECT id, title, json_extract(source, '$.id') AS source_id, status FROM jobs WHERE status IN ('pending','running','approved')" + (g ? " AND (graph = ? OR graph LIKE ?)" : "")).bind(...(g ? [g, g + "/%"] : [])).all()).results;
+  const rows = (await env.DB.prepare(`SELECT s.source_id AS id, s.title AS title, COUNT(*) AS items, MAX(s.added) AS added, (SELECT status FROM ledger l WHERE l.source_id = s.source_id) AS status FROM sources s JOIN nodes n ON n.key = s.key${g ? " WHERE n.graph = ? OR (n.graph > ? AND n.graph < ?)" : ""} GROUP BY s.source_id ORDER BY added DESC LIMIT 200`).bind(...(g ? [g, g + "/", g + "0"] : [])).all()).results;
+  const pending = (await env.DB.prepare("SELECT id, title, json_extract(source, '$.id') AS source_id, status FROM jobs WHERE status IN ('pending','running','approved')" + (g ? " AND (graph = ? OR (graph > ? AND graph < ?))" : "")).bind(...(g ? [g, g + "/", g + "0"] : [])).all()).results;
   return { sources: rows, queued: pending.length ? pending : undefined, note: "Compare these ids with the course's file list; request_job only files that are missing here and not queued." };
 }
 
 export async function listGraphs(env) {
   const cap = Number(env.NODE_CAP || 800);
-  const rows = (await env.DB.prepare("SELECT graph, COUNT(*) AS nodes, MAX(updated) AS updated FROM nodes WHERE type != 'stub' GROUP BY graph ORDER BY updated DESC").all()).results;
+  // Counting needs a full scan of nodes, and the dashboard asks every minute: cache it; writes clear the cache.
+  const hit = await env.DB.prepare("SELECT v, updated FROM state WHERE k = 'cache:graphs'").first();
+  let rows = hit && Date.now() - Date.parse(hit.updated) < 600e3 ? JSON.parse(hit.v) : null;
+  if (!rows) {
+    rows = (await env.DB.prepare("SELECT graph, COUNT(*) AS nodes, MAX(updated) AS updated FROM nodes WHERE type != 'stub' GROUP BY graph ORDER BY updated DESC").all()).results;
+    await upsertState(env, "cache:graphs", JSON.stringify(rows), now(), "hub").run();
+  }
   return { graphs: rows.map((r) => ({ ...r, note: r.nodes > cap ? `over the ${cap}-node cap: split into sub-graphs (graphify communities)` : undefined })) };
 }
 
@@ -484,7 +497,8 @@ export async function requestJob(env, a, by) {
 export async function getBrief(env, a, by) {
   const t = now();
   const last = (await env.DB.prepare("SELECT v FROM state WHERE k = 'last_brief_at'").first())?.v || "1970-01-01T00:00:00.000Z";
-  const added = (await env.DB.prepare("SELECT title, COUNT(*) AS n FROM sources WHERE added > ? GROUP BY source_id ORDER BY MAX(added)").bind(last).all()).results;
+  // One row per file (ledger) instead of one per node (sources): a big push no longer makes every brief scan thousands of rows.
+  const added = (await env.DB.prepare("SELECT title, items AS n FROM ledger WHERE updated > ? AND status IN ('pushed','extracted') ORDER BY updated").bind(last).all()).results;
   const pending = (await env.DB.prepare("SELECT id, kind, title, created, snooze_until FROM jobs WHERE status = 'pending' ORDER BY created").all()).results;
   const due = pending.filter((j) => !j.snooze_until || j.snooze_until <= t);
   const stale = due.filter((j) => Date.parse(t) - Date.parse(j.created) > STALE_DAYS * DAY);
@@ -702,7 +716,7 @@ async function runGeminiJob(env, job, by, returnItems, apiKey) {
     return { duplicate_of: dup.title, gemini_calls: 0, note: "Same file content as an already-processed source; no Gemini call." };
   }
   const graph = normGraph(job.graph) || "general";
-  const reuse = (await env.DB.prepare("SELECT key FROM nodes WHERE graph = ? OR graph LIKE ? ORDER BY updated DESC LIMIT 250").bind(graph, graph + "/%").all()).results.map((r) => r.key);
+  const reuse = (await env.DB.prepare("SELECT key FROM nodes WHERE graph = ? OR (graph > ? AND graph < ?) ORDER BY updated DESC LIMIT 250").bind(graph, graph + "/", graph + "0").all()).results.map((r) => r.key);
   const file = await geminiUpload(env, bytes, mime, job.title || src.id, apiKey);
   const out = await geminiExtract(env, file, mime, graph, job.title || src.id, reuse, src.detail === "full" || /\bdetail(ed)?\b|\bfull\b/i.test(job.note || ""), apiKey);
   fetch(`${GEM}/v1beta/${file.name}`, { method: "DELETE", headers: { "x-goog-api-key": apiKey } }).catch(() => {});
@@ -743,11 +757,12 @@ async function reviewJob(env, id) {
   const src = JSON.parse(job.source || "{}");
   const notes = [];
   if (src.canvas_file_id && !src.url && !env.CANVAS_TOKEN) notes.push("will fail: the hub has no Canvas token");
-  const have = await env.DB.prepare("SELECT COUNT(*) AS n, MAX(title) AS title FROM sources WHERE source_id = ? OR lower(title) = lower(?)").bind(String(src.id), String(job.title || "")).first();
+  let have = await env.DB.prepare("SELECT COUNT(*) AS n, MAX(title) AS title FROM sources WHERE source_id = ?").bind(String(src.id)).first();
+  if (!have?.n) have = await env.DB.prepare("SELECT COUNT(*) AS n, MAX(title) AS title FROM sources WHERE lower(title) = lower(?)").bind(String(job.title || "")).first();
   if (have?.n) notes.push(`graph already has ${have.n} node(s) from "${have.title}"; only worth it as a detail pass`);
   else if (job.graph && docSig(job.title)) {
     const sig = docSig(job.title);
-    const rows = (await env.DB.prepare("SELECT s.title AS title, COUNT(*) AS n FROM sources s JOIN nodes n ON n.key = s.key WHERE n.graph = ? OR n.graph LIKE ? GROUP BY s.source_id LIMIT 400").bind(rootOf(job.graph), rootOf(job.graph) + "/%").all()).results;
+    const rows = (await env.DB.prepare("SELECT s.title AS title, COUNT(*) AS n FROM sources s JOIN nodes n ON n.key = s.key WHERE n.graph = ? OR (n.graph > ? AND n.graph < ?) GROUP BY s.source_id LIMIT 400").bind(rootOf(job.graph), rootOf(job.graph) + "/", rootOf(job.graph) + "0").all()).results;
     const hit = rows.find((r) => docSig(r.title) === sig);
     if (hit) notes.push(`looks like "${hit.title}" (${hit.n} nodes already); approve only if you want a fuller pass`);
   }
@@ -1109,7 +1124,7 @@ async function canvasCheck(env) {
   for (const root of roots) {
     const c = courses.find((x) => String(x.course_code || x.name || "").toLowerCase().replace(/[^a-z0-9]/g, "").includes(root));
     if (!c) continue;
-    const titles = (await env.DB.prepare("SELECT DISTINCT s.title FROM sources s JOIN nodes n ON n.key = s.key WHERE n.graph = ? OR n.graph LIKE ?").bind(root, root + "/%").all()).results.map((r) => String(r.title || ""));
+    const titles = (await env.DB.prepare("SELECT DISTINCT s.title FROM sources s JOIN nodes n ON n.key = s.key WHERE n.graph = ? OR (n.graph > ? AND n.graph < ?)").bind(root, root + "/", root + "0").all()).results.map((r) => String(r.title || ""));
     const sigs = new Set(titles.map(docSig).filter(Boolean)), lower = new Set(titles.map((x) => x.toLowerCase()));
     const mods = await canvasGet(env, `/api/v1/courses/${c.id}/modules?include[]=items&per_page=100`);
     for (const it of mods.flatMap((m) => m.items || []).filter((i) => i.type === "File" && i.content_id)) {
@@ -1148,6 +1163,7 @@ async function wardenConcerns(env, { canvas, audit }) {
 
 export async function runWarden(env, a, by) {
   const today = now().slice(0, 10);
+  await env.DB.prepare("DELETE FROM events WHERE at < ?").bind(new Date(Date.now() - 60 * DAY).toISOString()).run();
   const dq = null; // the queue drains every 15 minutes (and right after this run when called from cron)
   const retry = { line: dq && dq.ran ? `ran ${dq.ran} queued Gemini job(s): ${dq.done} done${dq.left ? `, ${dq.left} still queued` : ""}` : "" };
   let canvas = null;
@@ -1198,16 +1214,18 @@ export async function setState(env, a, by) {
 
 export async function getState(env, a) {
   const p = String(a.prefix || a.k || "");
-  const rows = (await env.DB.prepare("SELECT k, v, updated, by FROM state WHERE k = ? OR k LIKE ? ORDER BY k LIMIT 100").bind(p, p + "%").all()).results;
+  const rows = (await env.DB.prepare("SELECT k, v, updated, by FROM state WHERE k >= ? AND k < ? ORDER BY k LIMIT 100").bind(p, p + "\uffff").all()).results;
   return { state: rows.map((r) => { let v = r.v; try { v = JSON.parse(r.v); } catch {} return { ...r, v }; }) };
 }
 
 async function exportGraph(env, graph, withText) {
   const g = normGraph(graph);
   const cols = withText ? "n.key, n.graph, n.type, n.community, n.text || COALESCE('; answer ' || (SELECT v FROM state WHERE k = 'answer:' || n.key), '') AS text, (SELECT group_concat(s.title || COALESCE(' p.' || s.pages, ''), '; ') FROM sources s WHERE s.key = n.key) AS src" : "n.key, n.graph, n.type, n.community";
-  const nodes = (await env.DB.prepare(`SELECT ${cols} FROM nodes n` + (g ? " WHERE n.graph = ? OR n.graph LIKE ?" : "")).bind(...(g ? [g, g + "/%"] : [])).all()).results;
+  const nodes = (await env.DB.prepare(`SELECT ${cols} FROM nodes n` + (g ? " WHERE n.graph = ? OR (n.graph > ? AND n.graph < ?)" : "")).bind(...(g ? [g, g + "/", g + "0"] : [])).all()).results;
   const keys = new Set(nodes.map((n) => n.key));
-  const edges = (await env.DB.prepare("SELECT a, b, rel FROM edges").all()).results.filter((e) => keys.has(e.a) && keys.has(e.b));
+  const edges = g
+    ? (await env.DB.prepare("SELECT e.a, e.b, e.rel FROM edges e JOIN nodes n ON n.key = e.a WHERE n.graph = ? OR (n.graph > ? AND n.graph < ?)").bind(g, g + "/", g + "0").all()).results.filter((e) => keys.has(e.b))
+    : (await env.DB.prepare("SELECT a, b, rel FROM edges").all()).results.filter((e) => keys.has(e.a) && keys.has(e.b));
   return { nodes, edges };
 }
 
@@ -1223,7 +1241,7 @@ async function setClusters(env, a) {
 
 async function recentEvents(env) {
   const events = (await env.DB.prepare("SELECT at, by, tool, summary FROM events ORDER BY id DESC LIMIT 40").all()).results;
-  const touched = (await env.DB.prepare("SELECT by, MAX(at) AS at FROM events GROUP BY by ORDER BY at DESC").all()).results;
+  const touched = (await env.DB.prepare("SELECT substr(k, 9) AS by, v AS at FROM state WHERE k >= 'touched:' AND k < 'touched;' ORDER BY v DESC").all()).results;
   return { events, last_touched: touched };
 }
 

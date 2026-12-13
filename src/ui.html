@@ -401,7 +401,9 @@ function renderActivity() {
 if (location.hash === '#approvals' || location.hash === '#activity') { S.view = location.hash.slice(1); [...$('#seg').children].forEach((x) => x.classList.toggle('on', x.dataset.v === S.view)); }
 (async () => {
   try { await loadAll(); render(); } catch (e) { $('#view').innerHTML = `<div class="empty"><div>${mascot('var(--err)', '', 60)}<h3>Couldn't reach the hub</h3><p>${esc(e.message)}</p></div></div>`; }
-  setInterval(async () => { try { const [b, ev, g] = await Promise.all([api('brief'), api('events'), api('graphs')]); S.brief = b; S.events = ev; S.graphs = g.graphs; stats(); if (S.view === 'activity') renderActivity(); } catch {} }, 30000);
+  const poll = async () => { if (document.visibilityState !== 'visible') return; try { const [b, ev, g] = await Promise.all([api('brief'), api('events'), api('graphs')]); S.brief = b; S.events = ev; S.graphs = g.graphs; stats(); if (S.view === 'activity') renderActivity(); } catch {} };
+  setInterval(poll, 60000); // only while the window is visible: every poll reads the database
+  document.addEventListener('visibilitychange', poll);
 })();
 </script>
 </body>
