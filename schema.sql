@@ -98,3 +98,5 @@ CREATE INDEX IF NOT EXISTS sources_added ON sources(added);
 CREATE INDEX IF NOT EXISTS sources_sid ON sources(source_id);
 CREATE INDEX IF NOT EXISTS sources_title ON sources(lower(title));
 CREATE INDEX IF NOT EXISTS nodes_type ON nodes(type);
+-- History lookups by node (query, amend, slip counts) without scanning the whole table.
+CREATE INDEX IF NOT EXISTS history_key_id ON history(key, id);

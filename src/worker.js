@@ -94,6 +94,35 @@ async function inChunks(env, sqlFn, values, size = 80) {
   return out;
 }
 
+// Re-index from whatever the row holds after the write (used where a conditional write may have kept another text).
+function ftsFromRow(env, key) {
+  return [
+    env.DB.prepare("DELETE FROM nodes_fts WHERE rowid = (SELECT rowid FROM nodes WHERE key = ?)").bind(key),
+    env.DB.prepare("INSERT INTO nodes_fts (rowid, key, type, text, graph) SELECT rowid, key, type, text, graph FROM nodes WHERE key = ? AND type != 'stub' AND text != ''").bind(key),
+  ];
+}
+
+// Numbers, signs, comparison operators and common units: two near-identical texts that differ here state different facts.
+const UNIT = "%|°c|°f|°|kg|mg|km|cm|mm|ms|min|kw|khz|mhz|hz|kpa|mol|ml|egp|usd|\\$";
+const NUM_RE = new RegExp(`([<>≤≥]=?\\s?|[-+−±]\\s?)?\\d+(?:[.,]\\d+)?(?:\\s?(?:${UNIT})(?![a-z]))?`, "gi");
+const DATE_WORD_RE = /\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|january|february|march|april|may|june|july|august|september|october|november|december)\b/g;
+function numberPrint(text) {
+  const t = String(text).toLowerCase();
+  return [...(t.match(NUM_RE) || []).map((x) => x.replace(/\s+/g, "").replace("−", "-").replace(/,(?=\d)/, ".")), ...(t.match(DATE_WORD_RE) || [])].sort();
+}
+const normText = (x) => String(x || "").toLowerCase().replace(/[^\p{L}\p{N}%]+/gu, " ").trim();
+function numbersDiffer(a, b) {
+  const x = numberPrint(a), y = numberPrint(b);
+  return x.length > 0 && y.length > 0 && x.join("|") !== y.join("|");
+}
+// Append one entry to a node's conflict list (creates the list with the current text first).
+function conflictStmt(env, key, current, entry, t, by) {
+  return env.DB.prepare(
+    "INSERT INTO state (k, v, updated, by) VALUES (?, json_array(json(?), json(?)), ?, ?) " +
+    "ON CONFLICT(k) DO UPDATE SET v = json_insert(state.v, '$[#]', json(?)), updated = excluded.updated, by = excluded.by"
+  ).bind("conflict:" + key, JSON.stringify(current), JSON.stringify(entry), t, by, JSON.stringify(entry));
+}
+
 function ftsStmts(env, key, type, text, graph) {
   return [
     // Address the search row by the node's rowid: deleting by key would scan the whole FTS table on every write.
@@ -134,7 +163,6 @@ export function splitAnswer(text, answer) {
 const QTYPES = ["question", "exercise", "example", "mcq", "problem"];
 const PROGRESS_RE = /\b(done|undone|finished|unfinished|completed?|progress|status|attempted|left|owed|remaining|still)\b/i;
 const RESUME_RE = /\b(continue|resume|where (did )?we (stop|stopped|leave|left)|left off|pick (it )?up|carry on)\b/i;
-const REVEAL_RE = /\b(answers?|solutions?|solve|solved|check(?:\s+my)?|verify|final result|key)\b/i;
 const upsertState = (env, k, v, t, by) => env.DB.prepare("INSERT INTO state (k, v, updated, by) VALUES (?, ?, ?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated = excluded.updated, by = excluded.by").bind(k, v, t, by);
 
 async function nodeFlags(env, keys) {
@@ -226,7 +254,7 @@ export async function pushExtract(env, a, by) {
   const allKeys = [...new Set(rows.flatMap((r) => [r.key, ...r.links.map((l) => normKey(l, r.graph))]))];
   const existing = new Map((await inChunks(env, (n) => `SELECT key, type, text FROM nodes WHERE key IN (${inList(n)})`, allKeys)).map((r) => [r.key, r]));
   const stmts = [];
-  let added = 0, linked = 0, stubs = 0, merges = 0;
+  let added = 0, linked = 0, stubs = 0, merges = 0, contradictions = 0;
   const seenInBatch = new Set();
   let aliases = 0;
   for (const r of rows) {
@@ -239,48 +267,67 @@ export async function pushExtract(env, a, by) {
       }
     }
     const ex = existing.get(r.key);
+    let tk = r.key; // the node this item's answer, status, source and links belong to (a sibling, when one is made)
     if (ex && ex.type !== "stub" && ex.text) {
       linked++;
       // Same concept from a new source: keep one node, but never drop new facts. Append what the old text lacks.
       const nov = novelty(ex.text, r.text);
-      if (nov > 0.35 && nov < 0.85 && ex.text.length + r.text.length > 360) {
+      if (nov <= 0.35 && numbersDiffer(ex.text, r.text)) {
+        // Near-identical wording but different numbers/signs/units: a contradiction, not a paraphrase. Keep both, flag it.
+        stmts.push(env.DB.prepare("INSERT INTO history (key, old, new, why, by, at) VALUES (?, ?, ?, ?, ?, ?)").bind(r.key, ex.text, r.text, `variant from ${title} (different numbers; flagged as a conflict)`, by, t));
+        stmts.push(conflictStmt(env, r.key, { text: clip(ex.text, 300), by: ex.by || null, at: null, why: "current text" }, { text: clip(r.text, 300), by, at: t, why: `different numbers in ${title}` }, t, by));
+        contradictions++;
+      } else if (nov > 0.35 && nov < 0.85 && ex.text.length + r.text.length > 360) {
         stmts.push(env.DB.prepare("INSERT INTO history (key, old, new, why, by, at) VALUES (?, NULL, ?, ?, ?, ?)").bind(r.key, r.text, `variant from ${title} (node full, kept here)`, by, t));
       } else if (nov > 0.35 && nov < 0.85) {
         const merged = clip(`${ex.text} · ${r.text}`);
         stmts.push(env.DB.prepare("INSERT INTO history (key, old, new, why, by, at) VALUES (?, ?, ?, ?, ?, ?)").bind(r.key, ex.text, merged, `merged from ${title}`, by, t));
-        stmts.push(env.DB.prepare("UPDATE nodes SET text = ?, ver = ver + 1, updated = ?, by = ? WHERE key = ?").bind(merged, t, by, r.key));
-        stmts.push(...ftsStmts(env, r.key, ex.type, merged, r.graph));
+        // Conditional on the text we read, so a concurrent change is never overwritten (the merge stays in history).
+        stmts.push(env.DB.prepare("UPDATE nodes SET text = ?, ver = ver + 1, updated = ?, by = ? WHERE key = ? AND text = ?").bind(merged, t, by, r.key, ex.text));
+        stmts.push(...ftsFromRow(env, r.key));
         ex.text = merged;
         merges++;
       } else if (nov >= 0.85) {
         // Reused key but a different fact (shares almost no words): keep it as a linked sibling instead of mixing it in.
         const sib = `${r.key}--${(title.toLowerCase().match(/[a-z0-9]+/g) || ["src"]).slice(0, 3).join("-")}`;
+        tk = sib; // everything below (answer, status, source, links) belongs to the sibling, never the original
         if (!existing.has(sib)) {
           added++;
           stmts.push(env.DB.prepare("INSERT OR IGNORE INTO nodes (key, graph, type, text, created, updated, by) VALUES (?, ?, ?, ?, ?, ?, ?)").bind(sib, r.graph, r.type, r.text, t, t, by));
-          stmts.push(...ftsStmts(env, sib, r.type, r.text, r.graph));
-          stmts.push(env.DB.prepare("INSERT OR IGNORE INTO sources (key, source_id, title, pages, added) VALUES (?, ?, ?, ?, ?)").bind(sib, sid, title, r.pages, t));
+          stmts.push(...ftsFromRow(env, sib));
           stmts.push(env.DB.prepare("INSERT OR IGNORE INTO edges (a, b, rel) VALUES (?, ?, 'related')").bind(sib, r.key));
           existing.set(sib, { key: sib, type: r.type, text: r.text });
         }
+      } else if (normText(ex.text) !== normText(r.text)) {
+        // A close rewording: the node keeps its text, but this source's exact wording is never lost.
+        stmts.push(env.DB.prepare("INSERT INTO history (key, old, new, why, by, at) VALUES (?, NULL, ?, ?, ?, ?)").bind(r.key, r.text, `variant from ${title}`, by, t));
       }
     } else if (!seenInBatch.has(r.key)) {
       added++;
+      // Fill a missing node or a stub only. If another push created the node since we looked, keep its text,
+      // record ours in history and flag the disagreement instead of silently overwriting it.
       stmts.push(env.DB.prepare(
         "INSERT INTO nodes (key, graph, type, text, created, updated, by) VALUES (?, ?, ?, ?, ?, ?, ?) " +
-        "ON CONFLICT(key) DO UPDATE SET type = excluded.type, text = excluded.text, graph = excluded.graph, updated = excluded.updated, by = excluded.by"
+        "ON CONFLICT(key) DO UPDATE SET type = excluded.type, text = excluded.text, graph = excluded.graph, updated = excluded.updated, by = excluded.by, ver = nodes.ver + 1 " +
+        "WHERE nodes.type = 'stub' OR nodes.text = ''"
       ).bind(r.key, r.graph, r.type, r.text, t, t, by));
-      stmts.push(...ftsStmts(env, r.key, r.type, r.text, r.graph));
+      stmts.push(env.DB.prepare("INSERT INTO history (key, old, new, why, by, at) SELECT ?, NULL, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM nodes WHERE key = ? AND text != ?)")
+        .bind(r.key, r.text, `variant from ${title} (concurrent write; flagged as a conflict)`, by, t, r.key, r.text));
+      stmts.push(env.DB.prepare(
+        "INSERT INTO state (k, v, updated, by) SELECT ?, json_array(json_object('text', n.text, 'by', n.by, 'at', n.updated, 'why', 'written concurrently'), json(?)), ?, ? FROM nodes n WHERE n.key = ? AND n.text != ? " +
+        "ON CONFLICT(k) DO UPDATE SET v = json_insert(state.v, '$[#]', json(?)), updated = excluded.updated"
+      ).bind("conflict:" + r.key, JSON.stringify({ text: clip(r.text, 300), by, at: t, why: `concurrent write from ${title}` }), t, by, r.key, r.text, JSON.stringify({ text: clip(r.text, 300), by, at: t, why: `concurrent write from ${title}` })));
+      stmts.push(...ftsFromRow(env, r.key));
       existing.set(r.key, { key: r.key, type: r.type, text: r.text });
     }
     seenInBatch.add(r.key);
-    if (r.answer) stmts.push(upsertState(env, "answer:" + r.key, r.answer, t, by));
-    if (r.status) { stmts.push(upsertState(env, "status:" + r.key, r.status, t, by)); stmts.push(env.DB.prepare("INSERT INTO history (key, old, new, why, by, at) VALUES (?, NULL, ?, ?, ?, ?)").bind(r.key, "status: " + r.status, "status change", by, t)); }
-    stmts.push(env.DB.prepare("INSERT OR IGNORE INTO sources (key, source_id, title, pages, added) VALUES (?, ?, ?, ?, ?)").bind(r.key, sid, title, r.pages, t));
+    if (r.answer) stmts.push(upsertState(env, "answer:" + tk, r.answer, t, by));
+    if (r.status) { stmts.push(upsertState(env, "status:" + tk, r.status, t, by)); stmts.push(env.DB.prepare("INSERT INTO history (key, old, new, why, by, at) VALUES (?, NULL, ?, ?, ?, ?)").bind(tk, "status: " + r.status, "status change", by, t)); }
+    stmts.push(env.DB.prepare("INSERT OR IGNORE INTO sources (key, source_id, title, pages, added) VALUES (?, ?, ?, ?, ?)").bind(tk, sid, title, r.pages, t));
     for (const l of r.links) {
       const lk = normKey(l, r.graph);
-      if (lk === r.key) continue;
-      stmts.push(env.DB.prepare("INSERT OR IGNORE INTO edges (a, b) VALUES (?, ?)").bind(r.key, lk));
+      if (lk === tk || lk === r.key) continue;
+      stmts.push(env.DB.prepare("INSERT OR IGNORE INTO edges (a, b) VALUES (?, ?)").bind(tk, lk));
       if (!existing.has(lk)) {
         stubs++;
         existing.set(lk, { key: lk, type: "stub", text: "" });
@@ -290,8 +337,10 @@ export async function pushExtract(env, a, by) {
   }
   stmts.push(env.DB.prepare(
     "INSERT INTO ledger (source_id, title, status, items, updated, by) VALUES (?, ?, 'pushed', ?, ?, ?) " +
-    "ON CONFLICT(source_id) DO UPDATE SET items = ledger.items + excluded.items, updated = excluded.updated, by = excluded.by, status = CASE WHEN ledger.status = 'failed' THEN 'pushed' ELSE ledger.status END"
+    "ON CONFLICT(source_id) DO UPDATE SET updated = excluded.updated, by = excluded.by, status = CASE WHEN ledger.status = 'failed' THEN 'pushed' ELSE ledger.status END"
   ).bind(sid, title, rows.length, t, by));
+  // Distinct nodes from this source, so a replayed or retried push never inflates the count.
+  stmts.push(env.DB.prepare("UPDATE ledger SET items = (SELECT COUNT(DISTINCT key) FROM sources WHERE source_id = ?) WHERE source_id = ?").bind(sid, sid));
   // A push from a surface that read the file itself fulfils any queued or failed Gemini job for the same source,
   // so the nightly retry never spends Gemini on a file that is already in. Gemini's own pushes are skipped here.
   if (by !== "gemini" && by !== "warden") stmts.push(env.DB.prepare("UPDATE jobs SET status = 'done', updated = ?, result = ? WHERE kind IN ('gemini_extract','claude_extract') AND json_extract(source, '$.id') = ? AND status IN ('pending','failed','approved')").bind(t, JSON.stringify({ fulfilled_by: by, items: rows.length, gemini_calls: 0 }), sid));
@@ -313,16 +362,23 @@ export async function amend(env, a, by) {
   const t = now();
   const sp = splitAnswer(String(a.fix), a.answer);
   a = { ...a, fix: sp.text || String(a.fix) };
-  const cur = await env.DB.prepare("SELECT key, type, text, graph FROM nodes WHERE key = ?").bind(key).first();
+  const cur = await env.DB.prepare("SELECT key, type, text, graph, ver FROM nodes WHERE key = ?").bind(key).first();
+  const norm = (x) => String(x || "").toLowerCase().replace(/\s+/g, " ").trim();
+  const sameText = !!cur && cur.type !== "stub" && norm(cur.text) === norm(a.fix); // e.g. only the status or answer changed
   const stmts = [];
   let type, graph, conflict = false;
-  if (/(guess|unverified|assum|not sure|inferred|unconfirmed)/i.test(a.why || "")) stmts.push(env.DB.prepare("INSERT INTO state (k, v, updated, by) VALUES (?, ?, ?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated = excluded.updated, by = excluded.by").bind("unverified:" + key, clip(a.why, 120), t, by));
+  if (sameText) { /* a status/answer-only amend leaves the unverified and warden flags alone */ }
+  else if (/(guess|unverified|assum|not sure|inferred|unconfirmed)/i.test(a.why || "")) stmts.push(env.DB.prepare("INSERT INTO state (k, v, updated, by) VALUES (?, ?, ?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated = excluded.updated, by = excluded.by").bind("unverified:" + key, clip(a.why, 120), t, by));
   else stmts.push(env.DB.prepare("DELETE FROM state WHERE k = ?").bind("unverified:" + key));
-  stmts.push(env.DB.prepare("DELETE FROM state WHERE k = ?").bind("review:" + key)); // an amend settles a warden flag
-  if (cur) {
+  if (!sameText) stmts.push(env.DB.prepare("DELETE FROM state WHERE k = ?").bind("review:" + key)); // a text amend settles a warden flag
+  if (sameText) {
+    // Same fact, new progress: no text version, no conflict. Status, answer and links are handled below.
+    type = cur.type;
+    graph = cur.graph;
+  } else if (cur) {
     // Two surfaces disagreeing within a week is a conflict to show, not a silent last-write-wins.
-    const last = await env.DB.prepare("SELECT new, by, at, why FROM history WHERE key = ? ORDER BY id DESC LIMIT 1").bind(key).first();
-    const norm = (x) => String(x || "").toLowerCase().replace(/\s+/g, " ").trim();
+    // Compare against the last text revision only: status changes and source variants are not text edits.
+    const last = await env.DB.prepare("SELECT new, by, at, why FROM history WHERE key = ? AND (why IS NULL OR (why != 'status change' AND why NOT LIKE 'variant from %' AND why NOT LIKE 'merged from %')) ORDER BY id DESC LIMIT 1").bind(key).first();
     if (last && last.by && last.by !== by && Date.now() - Date.parse(last.at) < STALE_DAYS * DAY && norm(last.new) !== norm(a.fix)) {
       const prev = JSON.parse((await env.DB.prepare("SELECT v FROM state WHERE k = ?").bind("conflict:" + key).first())?.v || "null") || [{ text: last.new, by: last.by, at: last.at, why: last.why }];
       prev.push({ text: clip(a.fix, 300), by, at: t, why: a.why || null });
@@ -331,15 +387,17 @@ export async function amend(env, a, by) {
     }
     type = cur.type === "stub" ? String(a.type || "fact").toLowerCase() : cur.type;
     graph = cur.graph;
+    // Compare-and-swap on the version we read: if another surface changed the node meanwhile, nothing is written.
+    const cas = await env.DB.prepare("UPDATE nodes SET text = ?, type = ?, ver = ver + 1, updated = ?, by = ? WHERE key = ? AND ver = ?").bind(clip(a.fix), type, t, by, key, cur.ver).run();
+    if (!cas.meta?.changes) throw new Error(`version conflict: ${key} was changed by another surface while you were editing it. Read it again (get_nodes) and retry the amend.`);
     stmts.push(env.DB.prepare("INSERT INTO history (key, old, new, why, by, at) VALUES (?, ?, ?, ?, ?, ?)").bind(key, cur.text, clip(a.fix), a.why || null, by, t));
-    stmts.push(env.DB.prepare("UPDATE nodes SET text = ?, type = ?, ver = ver + 1, updated = ?, by = ? WHERE key = ?").bind(clip(a.fix), type, t, by, key));
   } else {
     type = String(a.type || (/(slip|trap|mistake)/.test(key) ? "slip" : "fact")).toLowerCase();
     graph = graphOf(key);
     stmts.push(env.DB.prepare("INSERT INTO nodes (key, graph, type, text, created, updated, by) VALUES (?, ?, ?, ?, ?, ?, ?)").bind(key, graph, type, clip(a.fix), t, t, by));
     stmts.push(env.DB.prepare("INSERT INTO history (key, old, new, why, by, at) VALUES (?, NULL, ?, ?, ?, ?)").bind(key, clip(a.fix), a.why || null, by, t));
   }
-  stmts.push(...ftsStmts(env, key, type, clip(a.fix), graph));
+  if (!sameText) stmts.push(...ftsStmts(env, key, type, clip(a.fix), graph));
   if (sp.answer && sp.text) stmts.push(upsertState(env, "answer:" + key, clip(sp.answer, 600), t, by));
   if (a.status) { stmts.push(upsertState(env, "status:" + key, String(a.status).slice(0, 30).toLowerCase(), t, by)); stmts.push(env.DB.prepare("INSERT INTO history (key, old, new, why, by, at) VALUES (?, NULL, ?, ?, ?, ?)").bind(key, "status: " + String(a.status).slice(0, 30).toLowerCase(), "status change", by, t)); }
   for (const l of Array.isArray(a.links) ? a.links : []) {
@@ -347,9 +405,14 @@ export async function amend(env, a, by) {
     if (lk !== key) stmts.push(env.DB.prepare("INSERT OR IGNORE INTO edges (a, b) VALUES (?, ?)").bind(key, lk));
   }
   stmts.push(env.DB.prepare("DELETE FROM state WHERE k = 'cache:graphs'"));
-  await env.DB.batch(stmts);
+  try {
+    await env.DB.batch(stmts);
+  } catch (e) {
+    if (!cur && /UNIQUE|constraint/i.test(String(e.message))) throw new Error(`version conflict: ${key} was just created by another surface. Read it (get_nodes) and retry the amend.`);
+    throw e;
+  }
   await logEvent(env, by, "amend", `${key}${a.why ? ": " + a.why : ""}`);
-  return { key, status: cur ? "replaced (old version kept in history)" : "created", type, conflict: conflict ? "flagged: a different surface set another value this week; both versions are kept and shown on read" : undefined };
+  return { key, status: sameText ? "unchanged text (status/answer updated)" : cur ? "replaced (old version kept in history)" : "created", type, conflict: conflict ? "flagged: a different surface set another value this week; both versions are kept and shown on read" : undefined };
 }
 
 export async function query(env, a, by) {
@@ -357,7 +420,8 @@ export async function query(env, a, by) {
   if (!q) throw new Error("q is required");
   const k = Math.max(1, Math.min(10, Number(a.k) || 3));
   const terms = [...new Set((q.toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).filter((t) => (t.length > 1 || /\d/.test(t)) && !STOP.has(t)))].slice(0, 12);
-  const reveal = REVEAL_RE.test(q);
+  // Answers only on an explicit reveal: true. Never inferred from the wording ("quiz me, no answers" used to reveal them).
+  const reveal = a.reveal === true;
   const graph = normGraph(a.graph);
   const resume = RESUME_RE.test(q), progress = PROGRESS_RE.test(q);
   const head = [resume ? await leftOff(env, graph) : "", progress ? await progressSummary(env, graph) : ""].filter(Boolean).join("\n\n");
@@ -400,7 +464,7 @@ export async function query(env, a, by) {
     let extra = "";
     if (f.status) extra += `\nstatus: ${f.status}${sh.length > 1 ? " (was " + sh.slice(-3, -1).map((x) => String(x.new).replace("status: ", "") + " " + String(x.at).slice(5, 10)).join(", ") + ")" : ""}`;
     else if (QTYPES.includes(r.type)) extra += "\nstatus: not started";
-    if (f.answer) extra += reveal ? `\nanswer: ${f.answer}` : "\nanswer: stored, hidden (ask for the answer to reveal it)";
+    if (f.answer) extra += reveal ? `\nanswer: ${f.answer}` : "\nanswer: stored, hidden (call again with reveal: true to show it)";
     if (h.length && ["slip", "trap", "mistake"].includes(r.type)) extra += `\nlogged ${h.length}×: ` + h.map((x) => `${String(x.at).slice(0, 10)}${x.why ? " (" + clip(x.why, 60) + ")" : ""}`).join("; ");
     else if (h.length) { const l = h[h.length - 1]; if (l.why) extra += `\nlast change: ${clip(l.why, 80)} · ${l.by} ${String(l.at).slice(0, 10)}`; if (l.old && Date.now() - Date.parse(l.at) < STALE_DAYS * DAY) extra += `\nprevious: ${clip(l.old, 100)}${h.length > 1 && h[h.length - 2].why ? " (" + clip(h[h.length - 2].why, 40) + ")" : ""}`; }
     const s = src.filter((x) => x.key === r.key).map((x) => x.title + (x.pages ? " p." + x.pages : "")).join("; ");
@@ -434,6 +498,7 @@ export async function getNodes(env, a) {
     const fl = await nodeFlags(env, [...found]);
     for (const n of nodes) {
       if (fl[n.key]?.unverified) n.unverified = fl[n.key].unverified;
+      if (fl[n.key]?.review) n.warden_review = fl[n.key].review;
       if (fl[n.key]?.status) n.status = fl[n.key].status;
       if (fl[n.key]?.answer) n.answer = a.reveal ? fl[n.key].answer : "hidden (pass reveal: true to show it)";
       if (fl[n.key]?.conflict) { try { n.conflict = JSON.parse(fl[n.key].conflict); } catch {} }
@@ -475,7 +540,14 @@ export async function requestJob(env, a, by) {
     if (kind === "gemini_extract" && !src.url && !src.canvas_file_id) throw new Error("a gemini_extract job needs source.url or source.canvas_file_id so the hub can fetch the file itself");
     const done = await env.DB.prepare("SELECT status FROM ledger WHERE source_id = ? AND status IN ('extracted','pushed')").bind(sid).first();
     const full = src.detail === "full" && !(await env.DB.prepare("SELECT 1 FROM state WHERE k = ?").bind("detailed:" + sid).first());
-    if (done && !full) return { status: "already_in_graph", source: sid, note: "This source was processed before; query it instead." };
+    if (done && !full) {
+      // Same source id is not the same content: re-index when the file changed (or on an explicit refresh).
+      const refresh = a.refresh === true || src.refresh === true;
+      const rev = refresh ? null : await sourceRevision(env, src);
+      const seen = rev ? (await env.DB.prepare("SELECT v FROM state WHERE k = ?").bind("rev:" + sid).first())?.v : null;
+      if (!refresh && rev && !seen) await upsertState(env, "rev:" + sid, rev, now(), "hub").run(); // first look: remember it as the baseline
+      if (!refresh && !(rev && seen && rev !== seen)) return { status: "already_in_graph", source: sid, note: "This source was processed before and hasn't changed; query it instead. Pass refresh: true to re-index it anyway." };
+    }
   }
   const open = await env.DB.prepare("SELECT id, status FROM jobs WHERE kind = ? AND json_extract(source, '$.id') = ? AND status IN ('pending','running','approved')").bind(kind, sid).first();
   if (open) return { id: open.id, status: open.status, note: "Already queued." };
@@ -572,7 +644,9 @@ export async function approve(env, a, by, opts = {}) {
       results.push({ id: job.id, title: job.title, status: "approved", note: "A Claude surface reads it next time it opens the brief, then push_extract closes the job." });
       continue;
     }
-    await env.DB.prepare("UPDATE jobs SET status = 'running', updated = ? WHERE id = ?").bind(now(), job.id).run();
+    // Claim it atomically: two drains (cron + a manual run) must never run the same job twice.
+    const claim = await env.DB.prepare("UPDATE jobs SET status = 'running', updated = ? WHERE id = ? AND status != 'running' AND status != 'done'").bind(now(), job.id).run();
+    if (!claim.meta?.changes) { results.push({ id: job.id, title: job.title, status: "skipped", note: "already being run by another invocation" }); continue; }
     try {
       const r = job.kind === "new_graph" ? await runNewGraph(env, job, by) : job.kind === "warden_fix" ? await applyWardenFix(env, job, by) : job.kind === "warden_task" ? await runWardenTask(env, job, by, opts.apiKey) : await runGeminiJob(env, job, by, a.return_items === true, opts.apiKey);
       await env.DB.prepare("UPDATE jobs SET status = 'done', updated = ?, result = ? WHERE id = ?").bind(now(), JSON.stringify(r), job.id).run();
@@ -607,7 +681,7 @@ async function fetchSource(env, src) {
   if (src.url) {
     const r = await fetch(src.url, { redirect: "follow", headers: { "User-Agent": USER_AGENT } });
     if (!r.ok) throw new Error(`could not fetch ${src.url}: HTTP ${r.status}`);
-    return { bytes: await r.arrayBuffer(), mime: (r.headers.get("content-type") || "application/pdf").split(";")[0] };
+    return { bytes: await r.arrayBuffer(), mime: (r.headers.get("content-type") || "application/pdf").split(";")[0], rev: r.headers.get("etag") || r.headers.get("last-modified") || null };
   }
   if (src.canvas_file_id) {
     if (!env.CANVAS_TOKEN) throw new Error("CANVAS_TOKEN is not set on the hub, so it cannot fetch Canvas files by id; pass source.url instead");
@@ -616,9 +690,23 @@ async function fetchSource(env, src) {
     const m = await meta.json();
     const r = await fetch(m.url, { redirect: "follow", headers: { "User-Agent": USER_AGENT } });
     if (!r.ok) throw new Error(`Canvas download failed: HTTP ${r.status}`);
-    return { bytes: await r.arrayBuffer(), mime: m["content-type"] || "application/pdf" };
+    return { bytes: await r.arrayBuffer(), mime: m["content-type"] || "application/pdf", rev: m.modified_at || m.updated_at || null };
   }
   throw new Error("source has no url or canvas_file_id");
+}
+
+// The source's current revision without downloading it: Canvas modified_at, or the URL's ETag / Last-Modified.
+async function sourceRevision(env, src) {
+  try {
+    if (src.canvas_file_id && env.CANVAS_TOKEN) {
+      const r = await fetch(`${env.CANVAS_BASE_URL}/api/v1/files/${encodeURIComponent(src.canvas_file_id)}`, { headers: { Authorization: `Bearer ${env.CANVAS_TOKEN.trim()}`, Accept: "application/json", "User-Agent": USER_AGENT } });
+      if (r.ok) { const m = await r.json(); return m.modified_at || m.updated_at || null; }
+    } else if (src.url) {
+      const r = await fetch(src.url, { method: "HEAD", redirect: "follow", headers: { "User-Agent": USER_AGENT } });
+      if (r.ok) return r.headers.get("etag") || r.headers.get("last-modified") || null;
+    }
+  } catch {}
+  return null;
 }
 
 async function sha256(buf) {
@@ -707,7 +795,7 @@ async function runGeminiJob(env, job, by, returnItems, apiKey) {
   apiKey = (apiKey || env.GEMINI_API_KEY || "").trim();
   if (!apiKey) throw new Error("GEMINI_API_KEY is not set on the hub");
   const src = JSON.parse(job.source);
-  const { bytes, mime } = await fetchSource(env, src);
+  const { bytes, mime, rev } = await fetchSource(env, src);
   const hash = await sha256(bytes);
   const dup = await env.DB.prepare("SELECT source_id, title FROM ledger WHERE hash = ? AND status IN ('extracted','pushed') AND source_id != ?").bind(hash, src.id).first();
   if (dup) {
@@ -722,6 +810,7 @@ async function runGeminiJob(env, job, by, returnItems, apiKey) {
   fetch(`${GEM}/v1beta/${file.name}`, { method: "DELETE", headers: { "x-goog-api-key": apiKey } }).catch(() => {});
   const res = await pushExtract(env, { graph, source: { id: src.id, title: job.title || src.id }, items: out.items, _lenient: true }, "gemini");
   await env.DB.prepare("UPDATE ledger SET hash = ?, status = 'extracted', updated = ? WHERE source_id = ?").bind(hash, now(), src.id).run();
+  if (rev) await upsertState(env, "rev:" + src.id, rev, now(), "hub").run(); // the revision this extraction reflects
   if (src.detail === "full") await upsertState(env, "detailed:" + src.id, now(), now(), "hub").run();
   return { model: out.model, items: out.items.length, added: res.added, linked: res.linked, gemini_calls: 1, tokens: out.usage?.totalTokenCount, output_tokens: out.usage?.candidatesTokenCount, extracted: returnItems ? out.items : undefined };
 }
@@ -1215,12 +1304,15 @@ export async function setState(env, a, by) {
 export async function getState(env, a) {
   const p = String(a.prefix || a.k || "");
   const rows = (await env.DB.prepare("SELECT k, v, updated, by FROM state WHERE k >= ? AND k < ? ORDER BY k LIMIT 100").bind(p, p + "\uffff").all()).results;
-  return { state: rows.map((r) => { let v = r.v; try { v = JSON.parse(r.v); } catch {} return { ...r, v }; }) };
+  // Hidden answers stay hidden here too unless reveal: true is passed explicitly.
+  return { state: rows.map((r) => { if (r.k.startsWith("answer:") && a.reveal !== true) return { ...r, v: "hidden (pass reveal: true to show it)" }; let v = r.v; try { v = JSON.parse(r.v); } catch {} return { ...r, v }; }) };
 }
 
-async function exportGraph(env, graph, withText) {
+async function exportGraph(env, graph, withText, withAnswers) {
   const g = normGraph(graph);
-  const cols = withText ? "n.key, n.graph, n.type, n.community, n.text || COALESCE('; answer ' || (SELECT v FROM state WHERE k = 'answer:' || n.key), '') AS text, (SELECT group_concat(s.title || COALESCE(' p.' || s.pages, ''), '; ') FROM sources s WHERE s.key = n.key) AS src" : "n.key, n.graph, n.type, n.community";
+  // Answers are left out unless asked for explicitly (answers=1), so an export can't leak them into a quiz or a graph view.
+  const ans = withAnswers ? " || COALESCE('; answer ' || (SELECT v FROM state WHERE k = 'answer:' || n.key), '')" : "";
+  const cols = withText ? `n.key, n.graph, n.type, n.community, n.text${ans} AS text, (SELECT group_concat(s.title || COALESCE(' p.' || s.pages, ''), '; ') FROM sources s WHERE s.key = n.key) AS src` : "n.key, n.graph, n.type, n.community";
   const nodes = (await env.DB.prepare(`SELECT ${cols} FROM nodes n` + (g ? " WHERE n.graph = ? OR (n.graph > ? AND n.graph < ?)" : "")).bind(...(g ? [g, g + "/", g + "0"] : [])).all()).results;
   const keys = new Set(nodes.map((n) => n.key));
   const edges = g
@@ -1264,7 +1356,7 @@ async function api(request, env, op, url) {
     case "to_claude": return json(await sendToClaude(env, body, by));
     case "run_job": return json(await approve(env, { ids: [body.id] }, by, { apiKey: body.lane === "warden" ? env.WARDEN_GEMINI_KEY : undefined, inner: true }));
     case "warden": return request.method === "POST" ? json(await runWarden(env, body, by)) : json(await getState(env, { prefix: "warden:" }));
-    case "export": return json(await exportGraph(env, qp.graph, qp.text === "1"));
+    case "export": return json(await exportGraph(env, qp.graph, qp.text === "1", qp.answers === "1"));
     case "clusters": return json(await setClusters(env, body));
     case "state": return json(request.method === "POST" ? await setState(env, body, by) : await getState(env, qp));
     case "push_extract": return json(await pushExtract(env, body, by));
@@ -1292,7 +1384,7 @@ const TOOLS = [
   {
     name: "query",
     description: "Look up curated context in the shared graph. Returns the best matching nodes with their sources and linked keys. Use this before re-reading documents.",
-    inputSchema: { type: "object", properties: { q: { type: "string", description: "What you need, in plain words." }, graph: { type: "string", description: "Optional topic graph to search, e.g. math101 or q3-launch." }, k: { type: "integer", description: "How many nodes (1-10, default 3)." }, ...BY }, required: ["q"] },
+    inputSchema: { type: "object", properties: { q: { type: "string", description: "What you need, in plain words." }, graph: { type: "string", description: "Optional topic graph to search, e.g. math101 or q3-launch." }, k: { type: "integer", description: "How many nodes (1-10, default 3)." }, reveal: { type: "boolean", description: "Show stored answers. Only when the user asked for the answer/solution or you are marking their work. Never for quizzes. Default false." }, ...BY }, required: ["q"] },
     annotations: { readOnlyHint: true },
     run: (env, a, by) => query(env, a, by),
   },
@@ -1341,7 +1433,7 @@ const TOOLS = [
   {
     name: "request_job",
     description: "Queue a file for extraction. kind gemini_extract (default): the hub fetches the file and Gemini indexes it; Gemini is free, so it runs on its own within 15 minutes. kind claude_extract: a Claude surface must read the file (uses the user's Claude limits), so it waits for the user's OK, then shows as 'Claude to-do' in get_brief. kind new_graph: created right away.",
-    inputSchema: { type: "object", properties: { kind: { type: "string", enum: ["gemini_extract", "claude_extract", "new_graph"] }, graph: { type: "string" }, source: { type: "object", properties: { id: { type: "string" }, title: { type: "string" }, url: { type: "string" }, canvas_file_id: { type: "string" }, detail: { type: "string", enum: ["summary", "full"], description: "full = index every question, example, definition and formula with hidden answers (more Gemini output, far richer graph)." } } }, note: { type: "string" }, ...BY }, required: ["source"] },
+    inputSchema: { type: "object", properties: { kind: { type: "string", enum: ["gemini_extract", "claude_extract", "new_graph"] }, graph: { type: "string" }, source: { type: "object", properties: { id: { type: "string" }, title: { type: "string" }, url: { type: "string" }, canvas_file_id: { type: "string" }, detail: { type: "string", enum: ["summary", "full"], description: "full = index every question, example, definition and formula with hidden answers (more Gemini output, far richer graph)." } } }, refresh: { type: "boolean", description: "Re-index a source that was processed before (e.g. the file was revised). A changed Canvas file or URL is detected on its own." }, note: { type: "string" }, ...BY }, required: ["source"] },
     run: (env, a, by) => requestJob(env, a, by),
   },
   {
@@ -1370,8 +1462,8 @@ const TOOLS = [
   },
   {
     name: "get_state",
-    description: "Read shared values by exact key or key prefix.",
-    inputSchema: { type: "object", properties: { prefix: { type: "string" } }, required: ["prefix"] },
+    description: "Read shared values by exact key or key prefix. Stored answers (answer:*) stay hidden unless reveal: true.",
+    inputSchema: { type: "object", properties: { prefix: { type: "string" }, reveal: { type: "boolean", description: "Show answer:* values. Default false." } }, required: ["prefix"] },
     annotations: { readOnlyHint: true },
     run: (env, a) => getState(env, a),
   },

@@ -133,3 +133,18 @@ npx wrangler deploy
 ```
 
 It adds indexes and rebuilds the search index so writes stop scanning whole tables (D1 bills rows read; the free plan allows 5 million a day).
+
+If you deployed before the data-integrity fixes (December 2026), also run:
+
+```bash
+npx wrangler d1 execute graph-vader --remote --file migrations/0003-history-index.sql
+npx wrangler deploy
+```
+
+Older versions could store a sibling node's answer on the original question when a reused key held an unrelated fact. To check whether that happened in your data, list each original whose answer was written in the same push that created its `--` sibling:
+
+```bash
+npx wrangler d1 execute graph-vader --remote --command "SELECT substr(n.key,1,instr(n.key,'--')-1) AS original, n.key AS sibling FROM nodes n JOIN state a ON a.k = 'answer:'||substr(n.key,1,instr(n.key,'--')-1) WHERE n.key LIKE '%--%' AND a.updated = n.created"
+```
+
+For each row, the original's stored answer belongs to the sibling. Move it to the sibling if the sibling has none, delete it from the original, and set `review:<original>` so the warden re-checks the answer against the source.

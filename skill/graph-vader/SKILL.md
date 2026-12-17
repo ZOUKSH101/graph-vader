@@ -20,7 +20,9 @@ Skip the graph when the current conversation already holds the answer. Don't que
 
 - `query` returns about 3 nodes, plus linked ones and a footer. Raise `k` (up to 10) for "list every…" requests.
 - `get_nodes` with exact keys gets full nodes, `history: true` gets every past version, and `reveal: true` shows stored answers.
-- **Answers are hidden on purpose.** Question nodes show "answer: stored, hidden". `query` reveals them only when the question asks for the answer, a solution, or a check. Use `get_nodes` with `reveal: true` to mark the user's work. Never paste a stored answer into a quiz, a drill or a widget.
+- **Answers are hidden on purpose.** Question nodes show "answer: stored, hidden". Nothing reveals them except an explicit `reveal: true` (on `query`, `get_nodes` or `get_state`). Pass it only when the user asks for the answer or solution, or to mark their work. Never for a quiz, a drill or a widget.
+- **Conflicts:** a node may carry a `conflict` list, e.g. two sources giving different numbers or dates. Show both values and ask the user which is right, then `amend` the node with the settled text.
+- **"version conflict"** from `amend` means another surface changed the node a moment ago. Re-read it with `get_nodes` and retry.
 - **Flags mean something:**
   - "⚠ unverified" means the fact was a guess; say so.
   - "⚠ conflicting edits" means two surfaces disagreed; show both and ask the user.
