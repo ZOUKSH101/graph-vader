@@ -79,9 +79,11 @@ ok("GV-05 status change is not a conflict", !r5.out.conflict && !t5?.conflict &&
 
 // GV-06: warden review flag shows on get_nodes.
 await call("set_state", { k: "review:regress/triangle-area", v: "warden thinks the height is 5", by: "warden" });
-ok("GV-06 get_nodes shows the review flag", /height is 5/.test((await node("regress/triangle-area", false))?.warden_review || ""));
+// The node has a hidden answer, so without reveal the flag is announced but not quoted (it could contain the answer).
+const flag = async (reveal) => (await node("regress/triangle-area", reveal))?.warden_review || "";
+ok("GV-06 get_nodes shows the review flag", /height is 5/.test(await flag(true)) && /reveal: true/.test(await flag(false)));
 const st5 = await call("amend", { key: "regress/triangle-area", fix: "Geometry quiz: find the area of a synthetic triangle with base 10 and height 4.", status: "open", by: "surface-a" });
-ok("GV-06 a status-only amend keeps the review flag", /height is 5/.test((await node("regress/triangle-area", false))?.warden_review || ""), st5.out.status);
+ok("GV-06 a status-only amend keeps the review flag", /height is 5/.test(await flag(true)), st5.out.status);
 
 // GV-07: a processed source returns already_in_graph, but refresh: true re-queues it.
 await push("src-k", "Source Kilo", [{ key: "regress/kilo-fact", type: "fact", text: "Synthetic kilo fact for revision testing." }]);

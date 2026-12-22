@@ -16,7 +16,11 @@ $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $hubDir = Join-Path $env:USERPROFILE '.graph-vader'
 New-Item -ItemType Directory -Force -Path $hubDir | Out-Null
 $OutputEncoding = New-Object System.Text.UTF8Encoding $false   # stops PowerShell adding a BOM to piped secrets
-function Wrangler { & node (Join-Path $root 'node_modules\wrangler\bin\wrangler.js') @args }
+# A PowerShell function does not pass its pipeline input on by itself: without $input the secret never reaches wrangler.
+function Wrangler {
+    $exe = Join-Path $root 'node_modules\wrangler\bin\wrangler.js'
+    if ($MyInvocation.ExpectingInput) { $input | & node $exe @args } else { & node $exe @args }
+}
 Push-Location $root
 try {
     Write-Host '1/6 Checking Cloudflare login...'
@@ -48,6 +52,7 @@ try {
 
     Write-Host '3/6 Applying schema...'
     Wrangler d1 execute graph-vader --remote --file schema.sql --yes | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Applying schema.sql failed; nothing was deployed.' }
 
     Write-Host '4/6 Deploying worker...'
     $dep = (Wrangler deploy 2>&1) -join "`n"
@@ -75,7 +80,7 @@ try {
     Write-Host '6/6 Optional secrets...'
     if ($env:GEMINI_API_KEY) {
         $ans = Read-Host 'Upload GEMINI_API_KEY from your environment to the worker (needed for approved Gemini jobs)? [Y/n]'
-        if ($ans -ne 'n') { $env:GEMINI_API_KEY | Wrangler secret put GEMINI_API_KEY | Out-Null; Write-Host '   GEMINI_API_KEY uploaded (value not shown)' }
+        if ($ans -ne 'n') { $env:GEMINI_API_KEY | Wrangler secret put GEMINI_API_KEY | Out-Null; if ($LASTEXITCODE -ne 0) { throw 'Uploading GEMINI_API_KEY failed.' }; Write-Host '   GEMINI_API_KEY uploaded (value not shown)' }
     } else { Write-Host '   GEMINI_API_KEY not in your environment; run scripts\set-secrets.ps1 later to add it.' }
     Write-Host '   Optional: scripts\set-secrets.ps1 -Canvas adds a Canvas token; WARDEN_GEMINI_KEY via npx wrangler secret put.'
 

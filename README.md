@@ -17,9 +17,11 @@ Graph Vader is a shared memory for your AI assistants. It is an MCP server that 
 - **12 MCP tools** (listed below): query, write, amend, inspect, queue jobs, brief, approve, shared state.
 - **Hidden answers.** Question nodes keep their answer in a separate field. It is shown only when a query asks for an answer, a solution or a check, or when a tool asks to reveal it, so quizzes and drills do not leak answers.
 - **Statuses and version history.** Mark questions `done`, `attempted` or `open`. Every amend keeps the old text. Repeated slips are counted ("logged 3x"). Conflicting edits from two assistants are flagged and both versions are kept.
+- **Every document keeps its own keys.** Numbered questions start with their document (`quiz1-f25-3`, `sheet3-2`), and a sheet and its solutions share that prefix. An answer key therefore fills in the paper it belongs to, never question 3 of another one. When the same paper is read again, a fuller wording of a question replaces the shorter one; the old text stays in history. A different fact under a key that is already taken becomes its own linked node (`key--source`) instead of being mixed in.
+- **Disagreements are kept, not overwritten.** Different numbers in the same statement are flagged as a conflict. A second, different answer goes to history and the node says so. Answers from a solutions file outrank the ones Gemini worked out by itself.
 - **Left-off notes.** A `<graph>/session/<topic>` progress node tells the next chat where you stopped.
 - **Freshness.** A query reports when the graph was last compared with its real source, so assistants know when to look for new files.
-- **Approval policy.** Only Claude jobs wait for the user's OK, because they spend Claude limits. Gemini jobs, new graphs and warden fixes run on their own; exact duplicate requests are dropped.
+- **Approval policy.** Only Claude jobs wait for the user's OK, because they spend Claude limits. Gemini jobs, new graphs and warden fixes run on their own; a file that is already queued is not queued again.
 - **Nightly data warden** (cron, UTC):
   - health checks on the database and queues;
   - review of queued requests (duplicates, files that will fail);
@@ -97,7 +99,7 @@ Graph Vader is designed to run for free:
 | `scripts/` | Optional Windows helpers (deploy, secrets, scheduled tasks), the laptop runner and the graphify importer. |
 | `app/` | Optional Windows desktop wrapper. |
 | `skill/` | A Claude skill and ChatGPT instructions that teach assistants how to use the tools. |
-| `test/` | Smoke and stress suites; see [TESTING.md](TESTING.md). |
+| `test/` | Offline, smoke, regression and stress suites; see [TESTING.md](TESTING.md). |
 
 ## License
 

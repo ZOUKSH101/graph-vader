@@ -9,9 +9,10 @@
 //         %USERPROFILE%\.graph-vader\key.dpapi  (URL key, encrypted for your Windows account; written by deploy.ps1)
 // Overrides for testing: GRAPH_VADER_URL, GRAPH_VADER_KEY.
 import { readFileSync, writeFileSync, existsSync, mkdtempSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 
 const DIR = join(homedir(), ".graph-vader");
 const args = process.argv.slice(2);
@@ -38,6 +39,18 @@ async function api(c, op, body, qs = "") {
   return d;
 }
 
+// The dashboard opens through the desktop app's local server, so the secret key never lands in a notification,
+// the address bar or browser history. The server is started when it isn't running and stops after 12 idle hours.
+const APP = "http://127.0.0.1:4319";
+async function dashboard(hash = "") {
+  const up = () => fetch(`${APP}/api/ping`, { signal: AbortSignal.timeout(800) }).then((r) => r.ok, () => false);
+  if (!(await up())) {
+    spawn(process.execPath, [join(fileURLToPath(new URL("..", import.meta.url)), "app", "server.js"), "--port=4319", "--idle-exit=720"], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+    for (let i = 0; i < 40 && !(await up()); i++) await new Promise((r) => setTimeout(r, 250));
+  }
+  return `${APP}/ui/app/${hash}`;
+}
+
 const xml = (s) => String(s).replace(/[<>&"']/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&apos;" }[c]));
 function toast(title, lines, openUrl) {
   // Built-in WinRT toast through Windows PowerShell; no modules needed. Uses PowerShell's app id so it shows in Action Center.
@@ -62,7 +75,8 @@ async function brief() {
   if (b.quiet && !flag("force")) { console.log("Quiet day: nothing added, nothing to approve. No notification."); return; }
   const lines = b.text.split("\n").slice(1);
   const pend = b.pending.length;
-  toast(pend ? `Graph hub · ${pend} to approve` : "Graph hub · added today", lines.filter((l) => !l.startsWith("Reply")), `${c.url}/ui/${c.key}#approvals`);
+  const title = pend ? `${pend} to approve` : /^Claude to-do/m.test(b.text) && !b.added.length ? "files waiting for Claude" : "added today";
+  toast(`Graph hub · ${title}`, lines.filter((l) => !l.startsWith("Reply")), await dashboard("#approvals"));
   await api(c, "brief", null, "?mark_seen=1");
   console.log(b.text);
 }
@@ -93,8 +107,7 @@ async function status() {
 }
 
 async function open() {
-  const c = config();
-  execFileSync("cmd", ["/c", "start", "", `${c.url}/ui/${c.key}`]);
+  execFileSync("cmd", ["/c", "start", "", await dashboard()]);
 }
 
 const run = { brief, cluster, status, open }[cmd];

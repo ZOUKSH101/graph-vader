@@ -228,7 +228,9 @@ async function loadAll() {
   await loadGraph();
 }
 async function loadGraph() {
-  const d = await api('export', null, S.graph ? '?graph=' + encodeURIComponent(S.graph) : '');
+  const want = S.graph;
+  const d = await api('export', null, want ? '?graph=' + encodeURIComponent(want) : '');
+  if (want !== S.graph) return; // another graph was picked while this one loaded
   const prev = S.data ? new Map(S.data.nodes.map((n) => [n.key, n])) : new Map();
   d.nodes.forEach((n) => { const p = prev.get(n.key); if (p) { n.x = p.x; n.y = p.y; } });
   S.data = d; layout(d);
@@ -339,11 +341,12 @@ function moveNode(i) {
 async function side() {
   const el = $('#side');
   if (S.sel != null) {
-    const n = S.data.nodes[S.sel];
+    const want = S.sel, n = S.data.nodes[want];
     $('#sidehead').textContent = 'Node'; $('#sidecount').textContent = '';
     el.innerHTML = `<div class="sec">${mascot('var(--clay)', 'busy', 30)}</div>`;
     try {
       const d = await api('nodes', { keys: [n.key], history: true });
+      if (S.sel !== want) return; // another node was clicked meanwhile
       const node = d.nodes[0] || n;
       const links = S.data._E.filter(([a, b]) => a === S.sel || b === S.sel).map(([a, b]) => S.data.nodes[a === S.sel ? b : a].key);
       el.innerHTML = `<div class="card"><div class="key">${esc(node.key)}</div><div class="txt">${esc(node.text || '(stub: referenced, not written yet)')}</div>
@@ -383,7 +386,7 @@ function renderApprovals() {
     try { const r = how === 'approve' ? await api('approve', { ids, by: 'dashboard' }) : await api('skip', { ids, drop: how === 'drop', by: 'dashboard' }); toast(how === 'approve' ? (r.results || []).map((x) => `<b>${esc(x.title)}</b>: ${x.status}${x.added != null ? ' (+' + x.added + ')' : ''}`).join('<br>') || 'Nothing pending' : 'Done'); } catch (e) { toast(esc(e.message)); }
     await loadAll(); render(); };
   $('#view').querySelectorAll('[data-a]').forEach((b) => b.onclick = () => run([b.closest('.job').dataset.id], b.dataset.a));
-  const all = $('#all'); if (all) all.onclick = () => run('all', 'approve');
+  const all = $('#all'); if (all) all.onclick = () => run(P.map((j) => j.id), 'approve'); // what is on screen, not what was snoozed
   const wb = $('#warden'); if (wb) wb.onclick = async () => { wb.disabled = true; toast('Warden checking… the file audit can take a minute'); try { const r = await api('warden', { by: 'dashboard' }); toast(esc(r.summary || 'Done')); } catch (e) { toast(esc(e.message)); } await loadAll(); render(); };
   $('#sidehead').textContent = 'Today'; side();
 }

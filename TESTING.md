@@ -2,7 +2,13 @@
 
 ## Running the suites
 
-Both suites talk to a running worker over HTTP and use the throwaway key `devkey-local-test-0001`. They need no Cloudflare account.
+The offline suite needs nothing but Node 22.13 or newer: it runs the worker in the test process, on Node's own SQLite, with Gemini and Canvas faked.
+
+```bash
+npm run test:offline                                             # 31 checks, a few seconds
+```
+
+The other three talk to a running worker over HTTP and use the throwaway key `devkey-local-test-0001`. They need no Cloudflare account.
 
 ```bash
 npx wrangler d1 execute graph-vader --local --file schema.sql   # once
@@ -14,6 +20,7 @@ node test/regress.mjs                                            # 24 data-integ
 
 Optional arguments: `node test/smoke.mjs [baseUrl] [urlKey] [--gemini <pdfUrl>]`. Without a Gemini key the Gemini step checks that the job fails cleanly and stays retryable. `bash test/fresh.sh` resets the local database and restarts the server. `stress.mjs` writes `test/stress-result.txt` (git-ignored).
 
+- **offline**: what the worker does with real-world mess: an answer key that meets its question paper, question 1 of two exams, a model that reuses another paper's keys, answers that disagree, cut-off Gemini output, new files found at night, full notes, hidden answers, protocol versions.
 - **smoke**: auth, MCP handshake, 12 tools, pushing two sample lectures, idempotent re-push, retrieval accuracy on three questions, amend and version history, a second assistant reading the amended data, job queue, brief, approvals and skip, dashboard API. Sample data is in `test/fixtures/`.
 - **regress**: data-integrity regressions on synthetic data: a reused key never moves an answer to the wrong question; contradictory numbers, signs and dates are kept and flagged while paraphrases are not; concurrent pushes and amends never lose a version (amends use a version check and fail with a retryable "version conflict"); answers only appear with an explicit `reveal: true`; status-only amends are not conflicts; `get_nodes` shows warden review flags; revised sources can be re-indexed; replayed pushes don't inflate counts.
 - **stress**: JSON-RPC edge cases (batches, notifications, malformed input), hostile keys and queries (SQL-looking text, FTS operators), 25 parallel overlapping pushes, and a synthetic 1,500-node graph import with query latency and export size.
@@ -22,7 +29,7 @@ Optional arguments: `node test/smoke.mjs [baseUrl] [urlKey] [--gemini <pdfUrl>]`
 
 ### Local suites
 
-- smoke 23/23, stress 15/15, regress 24/24.
+- offline 31/31, smoke 23/23, stress 15/15, regress 24/24.
 - A 1,481-node graphify import runs in about 1.6 s.
 - Query latency on a 1.5k-node graph: p50 19 ms, p90 29 ms.
 - 25 parallel pushes with overlapping keys produce no duplicate nodes.

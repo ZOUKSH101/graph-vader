@@ -45,7 +45,7 @@ Skip the graph when the current conversation already holds the answer. Don't que
 | A scanned or long file no chat has read | `request_job` with `source.url` (or `source.canvas_file_id` if Canvas is configured); Gemini is free, so it runs on its own within 15 minutes | |
 | A file Gemini can't handle, or the user wants Claude to read it | `request_job` with `kind: "claude_extract"`; it waits for the user's OK because it uses their Claude limits | |
 
-**Key rules:** `<graph>/<kebab-slug>`, lowercase, no spaces. Numbered questions are `<course>/l15-9` (lecture plus printed number); examples are `l16-ex3`; decks are `math101/deck05-...`. Reuse the existing key for the same concept: `query` first and copy the key you see.
+**Key rules:** `<graph>/<kebab-slug>`, lowercase, no spaces. A numbered question starts with its own document, then the printed number: `math101/l15-9`, `l16-ex3`, `sheet3-2`, `quiz1-f25-3`, `final-f24-8`. A sheet and its solutions share that prefix. Never put a question under another paper's key: question 1 of one exam is not question 1 of the next. For a concept, reuse the key it already has: `query` first and copy the key you see.
 
 **Always pass `by`** with your surface name: `claude-chat`, `claude-code`, `chatgpt` (or your own name). It's how conflicts and the activity view know who wrote what.
 
