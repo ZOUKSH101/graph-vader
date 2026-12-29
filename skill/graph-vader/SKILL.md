@@ -82,5 +82,5 @@ Don't re-list when the check is fresh (under 24 hours). It costs about 2,500 tok
 ## Budget
 
 - A query is about 150–600 tokens. A lecture page image is about 1,600. Prefer the graph.
-- Graphs over 800 nodes are flagged by `list_graphs`. Split them by topic (`math101/vector-calc`).
+- Graphs over 2000 nodes are flagged by `list_graphs`. Don't split a course into sub-graphs: the duplicate check on new items only compares nodes in the same graph.
 - Push the detail once per file. Never push the same file twice: `list_sources` shows what's already in.

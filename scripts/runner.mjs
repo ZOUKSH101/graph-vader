@@ -96,6 +96,16 @@ async function cluster() {
   const communities = JSON.parse(readFileSync(join(tmp, "out.json"), "utf8"));
   const r = await api(c, "clusters", { communities });
   console.log(`Clustered ${d.nodes.length} nodes into ${new Set(Object.values(communities)).size} communities; updated ${r.updated}.`);
+  // Possible duplicates: scanned here because the worker's free-plan CPU limit (10 ms) is too small for it. Only proposed
+  // in the brief ("Possible duplicates: a = b"); nothing is merged. A failure here never fails the clustering.
+  if (!graph) try {
+    const { findDuplicates } = await import(new URL("../src/dupes.js", import.meta.url).href);
+    const [t, al] = await Promise.all([api(c, "export", null, "?text=1"), api(c, "state", null, "?prefix=alias:")]);
+    const alias = new Map((al.state || []).map((x) => [x.k.slice(6), String(x.v)]));
+    const pairs = findDuplicates(t.nodes.map((n) => ({ ...n, alias: alias.get(n.key) })));
+    await api(c, "state", { k: "warden:merges", v: pairs });
+    console.log(`Possible duplicates: ${pairs.length}.`);
+  } catch (e) { console.log("Duplicate scan skipped: " + (e.message || e)); }
 }
 
 async function status() {

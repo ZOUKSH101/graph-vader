@@ -12,7 +12,9 @@ const dir = mkdtempSync(join(tmpdir(), "graph-vader-test-"));
 const file = process.env.WORKER ? pathToFileURL(process.env.WORKER) : new URL("../src/worker.js", import.meta.url);
 writeFileSync(join(dir, "ui.mjs"), "export const uiPage = () => '';");
 writeFileSync(join(dir, "worker.mjs"), readFileSync(file, "utf8").replace('"./ui.js"', '"./ui.mjs"'));
-const { default: worker, splitAnswer, sameAnswer, numbersDiffer, salvageItems, docTag, docSig } = await import(pathToFileURL(join(dir, "worker.mjs")).href);
+writeFileSync(join(dir, "dupes.js"), readFileSync(new URL("../src/dupes.js", import.meta.url), "utf8"));
+const { findDuplicates } = await import(new URL("../src/dupes.js", import.meta.url).href);
+const { default: worker, splitAnswer, sameAnswer, numbersDiffer, salvageItems, docTag, docSig, isPlaceholderAnswer } = await import(pathToFileURL(join(dir, "worker.mjs")).href);
 
 const KEY = "k".repeat(30), realTimeout = globalThis.setTimeout;
 let env, id = 0;
@@ -35,6 +37,77 @@ const web = (gemini, extra = () => null) => async (u, init = {}) => {
 };
 const say = (v, finishReason = "STOP") => Response.json({ candidates: [{ content: { parts: [{ text: typeof v === "string" ? v : JSON.stringify(v) }] }, finishReason }], usageMetadata: {} });
 const ask = (sid, extra = {}, graph = "t") => call("request_job", { graph, source: { id: sid, title: "Doc " + sid, url: `https://x.test/${sid}.pdf`, ...extra }, by: "chat-a" });
+
+test("the cap applies to each graph while root totals stay combined", async () => {
+  env.NODE_CAP = 2;
+  const check = async () => (await api("warden", { canvas: false, audit: false, repairs: false })).health;
+  for (const key of ["t/l13/a", "t/l13/b", "t/sheets/c"]) await call("amend", { key, fix: key });
+  const h = await check();
+  assert.equal(h.graphs.t.nodes, 3); assert.ok(!h.graphs.t.over_cap);
+  await call("amend", { key: "t/l13/d", fix: "Another note" });
+  assert.match((await check()).lines.join(), /t\/l13 .*over the 2-node cap/);
+});
+
+test("placeholder answers exclude real short answers", () => {
+  for (const s of ["Challenge yourself.", "Lab Task.", "Apply Master Theorem", "see solution", "see the lecture", "left as an exercise", "try it yourself", "TBD", "TODO", "N/A"]) {
+    assert.ok(isPlaceholderAnswer(s)); assert.ok(isPlaceholderAnswer("  " + s.toUpperCase().replace(/\.?$/, ".") + "  "));
+  }
+  for (const s of ["B", "(c)", "42", "-3.5", "x = 2", "True", "O(n log n)", "Theta(n^2)"]) assert.equal(isPlaceholderAnswer(s), false);
+});
+
+test("push and amend ignore placeholders and the warden refills a stored one", async () => {
+  fresh({ GEMINI_API_KEY: KEY, CANVAS_TOKEN: KEY });
+  globalThis.fetch = web(() => say({ answers: [{ key: "t/q", answer: "42" }] }), (s) => s.includes("/api/v1/files/") ? Response.json({ url: "https://x.test/q.pdf" }) : null);
+  const p = await push("1234", "Sheet", [{ key: "q", type: "question", text: "What is six times seven?", answer: "Lab Task." }]);
+  assert.match(p.out.note, /placeholder answer for t\/q was ignored/);
+  assert.equal((await node("t/q")).answer, undefined);
+  const a = await call("amend", { key: "t/q", answer: "TODO", status: "open" });
+  assert.match(a.out.note, /placeholder answer for t\/q was ignored/);
+  assert.equal((await node("t/q")).status, "open"); assert.equal((await node("t/q")).answer, undefined);
+  env.DB.raw.exec("INSERT INTO state (k,v,updated,by) VALUES ('answer:t/q','see solution','2026','chat-a')");
+  const w = await api("warden", { canvas: false, audit: false });
+  assert.equal(w.health.graphs.t.no_answer, 1);
+  await api("drain");
+  assert.equal((await node("t/q", { reveal: true })).answer, "42");
+});
+
+test("the warden only suggests duplicate pairs, respecting aliases, scope and the limit", async () => {
+  const run = async () => {
+    const pairs = findDuplicates(sql("SELECT graph, type, key, text, (SELECT v FROM state WHERE k = 'alias:' || n.key) AS alias FROM nodes n"));
+    await api("state", { k: "warden:merges", v: pairs }); // what the laptop runner stores each night
+    return pairs;
+  };
+  for (const [key, fix, type] of [["t/a", "Hello,  world!"], ["t/b", "HELLO world"], ["t/c", "one two three four five six seven eight nine"], ["t/d", "one two three four five six seven eight nine ten"], ["t/session/a", "hello world"], ["t/sub/a", "hello world"], ["t/e", "hello world", "method"], ["t/f", "hello world", "progress"], ["t/g", "hello world", "progress"]]) await call("amend", { key, fix, type });
+  const before = sql("SELECT * FROM nodes ORDER BY key");
+  assert.deepEqual(await run(), [["t/a", "t/b"], ["t/c", "t/d"]]);
+  assert.match((await call("get_brief", { mark_seen: true })).text, /Possible duplicates: t\/a = t\/b, t\/c = t\/d/);
+  assert.equal((await call("get_brief")).out.quiet, true); // the same list does not notify again
+  assert.deepEqual(sql("SELECT * FROM nodes ORDER BY key"), before); assert.equal(sql("SELECT * FROM jobs").length, 0);
+  env.DB.raw.exec("INSERT INTO state (k,v,updated,by) VALUES ('alias:t/b','t/a','2026','chat-a')");
+  assert.doesNotMatch((await call("get_brief")).text, /t\/a = t\/b/); // the brief drops a pair redirected after the scan
+  assert.deepEqual(await run(), [["t/c", "t/d"]]);
+  for (let i = 0; i < 8; i++) await call("amend", { key: "t/x" + i, fix: "Same note" });
+  assert.equal((await run()).length, 20);
+});
+
+test("worked answers keep uncertainty notes and clean file checks verify until a text edit", async () => {
+  fresh({ WARDEN_GEMINI_KEY: KEY, WARDEN_MODELS: "one", CANVAS_TOKEN: KEY });
+  globalThis.fetch = web(() => say({ coverage: "Complete", missing: [], wrong: [{ key: "t/b", problem: "wrong sign", fix: "-2" }] }), (s) => s.includes("/api/v1/files/") ? Response.json({ url: "https://x.test/q.pdf" }) : null);
+  await push("1234", "Sheet", [{ key: "a", text: "Multiply six by seven", answer: "42 (Own Working)" }, { key: "b", text: "Find the slope" }, { key: "c", text: "Add two and two", answer: "4" }]);
+  await call("amend", { key: "t/b", answer: "Computed 2" });
+  for (const k of ["t/a", "t/b"]) assert.equal((await node(k)).unverified, "answer was worked out, not read from a source");
+  env.DB.raw.exec("UPDATE state SET v='prior doubt' WHERE k='unverified:t/b'");
+  await call("amend", { key: "t/b", fix: "Find the signed slope", answer: "2 computed" });
+  assert.equal((await node("t/b")).unverified, "prior doubt");
+  const w = await api("warden", { canvas: false, repairs: false });
+  assert.equal(w.audit.wrong, 1, w.audit.error);
+  assert.equal((await node("t/c")).verified, new Date().toISOString().slice(0, 10));
+  assert.equal((await node("t/b")).verified, undefined); // flagged wrong by the audit
+  assert.equal((await node("t/a")).verified, undefined); // a recorded doubt is not settled by a clean audit
+  assert.match((await call("query", { q: "Add two" })).text, /verified against source \(\d{4}-\d\d-\d\d\)/);
+  await call("amend", { key: "t/c", fix: "Add two and three" });
+  assert.equal((await node("t/c")).verified, undefined);
+});
 
 test("only clear answer markers in questions are split off; prose stays whole", () => {
   for (const s of ["Solve it with undetermined coefficients, ansatz y = Ae^{2x}", "Slip: used r sin(phi), correct is rho cos(phi)", "Covers complexity, correctness, scalability", "When he pastes code, answer only that part", "Theorem 3. Correct for n >= 2"]) {
@@ -171,6 +244,26 @@ test("the warden never puts an older version back over a newer edit", async () =
   globalThis.fetch = web(async () => { await call("amend", { key: "t/limit", fix: "Version E: the newest edit.", by: "chat-a" }); return say({ decisions: [{ key: "t/limit", choice: 1, reason: "older" }] }); });
   job("w2"); await api("run_job", { id: "w2" });
   assert.match((await node("t/limit")).text, /^Version E/);
+});
+
+test("an upload 400 is retried with its reason kept, and the later success closes the warden's Claude job", async () => {
+  fresh({ GEMINI_API_KEY: "x" });
+  globalThis.fetch = async (u, init) => String(u).includes("/upload/") ? Response.json({ error: { code: 400, message: "Request contains an invalid argument." } }, { status: 400 }) : web(() => say({ items: [] }))(u, init);
+  await ask("u1"); await api("drain");
+  const j = sql("SELECT kind, status, result FROM jobs WHERE json_extract(source,'$.id')='u1'");
+  assert.equal(j.length, 1, "one 400 does not escalate to Claude");
+  assert.equal(j[0].status, "failed");
+  assert.match(JSON.parse(j[0].result).error, /upload start failed: HTTP 400 \(application\/pdf, \d+ bytes\): Request contains an invalid argument/);
+  env.DB.raw.exec("INSERT INTO jobs (id,kind,title,source,status,requested_by,created,updated) VALUES ('cj','claude_extract','Doc u1','{\"id\":\"u1\"}','pending','warden','2026','2026')");
+  env.DB.raw.exec("INSERT INTO jobs (id,kind,title,source,status,requested_by,created,updated) VALUES ('mine','claude_extract','Doc u1','{\"id\":\"u1\"}','pending','chat-a','2026','2026')");
+  env.DB.raw.exec("UPDATE jobs SET updated='2026-01-01T00:00:00.000Z' WHERE kind='gemini_extract'");
+  globalThis.fetch = web(() => say({ items: [{ key: "t/u1", type: "fact", text: "Read on the second try." }] }));
+  await api("drain");
+  assert.deepEqual(sql("SELECT kind, requested_by, status FROM jobs ORDER BY kind, requested_by").map((r) => ({ ...r })), [
+    { kind: "claude_extract", requested_by: "chat-a", status: "pending" },
+    { kind: "claude_extract", requested_by: "warden", status: "done" },
+    { kind: "gemini_extract", requested_by: "chat-a", status: "done" },
+  ], "only the warden's fallback closes; a Claude read a chat asked for stays");
 });
 
 test("a job that was cut off comes back, and one that keeps dying stops", async () => {

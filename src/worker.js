@@ -194,13 +194,21 @@ async function findTwins(env, rows) {
 const ANSWER_RE = /(?:(?<=[.?!)\]])\s*|\s*[;,]\s*|\s*\n\s*)(?:the\s+)?(?:(?:correct\s+)?answers?\s*[:=]|ans\.?\s*[:=]|correct\s+answer\s+is\b)\s*(\S[\s\S]*)$|\s*;\s*(?:answer|ans)\s+(\S[\s\S]*)$/i;
 export function splitAnswer(text, answer, type = "question") {
   const t = String(text), m = QTYPES.includes(type) ? t.match(ANSWER_RE) : null;
-  if (!m || !m.index) return { text: t, answer: answer ? String(answer) : null };
+  if (!m || !m.index) return isPlaceholderAnswer(answer) ? { text: t, answer: null, ignored: true } : { text: t, answer: answer ? String(answer) : null };
   const body = t.slice(0, m.index).trim(), inline = (m[1] || m[2]).trim();
+  if (isPlaceholderAnswer(inline)) return { text: body, answer: answer && !isPlaceholderAnswer(answer) ? String(answer) : null, ignored: true };
+  if (isPlaceholderAnswer(answer)) return { text: body, answer: inline, ignored: true };
   if (!answer) return { text: body, answer: inline };
   const a = String(answer), n = (x) => x.toLowerCase().replace(/\s+/g, " ").trim(); // both given: hide the inline one too, lose neither
   return { text: body, answer: n(a).includes(n(inline)) ? a : n(inline).includes(n(a)) ? inline : `${a} · ${inline}` };
 }
 const QTYPES = ["question", "exercise", "example", "mcq", "problem"];
+export function isPlaceholderAnswer(s) {
+  return /^(?:challenge yourself|lab task|apply master theorem|see (?:the )?(?:solution|lecture)|left as an exercise|try it yourself|tbd|todo|n\/a)\.?$/i.test(String(s || "").trim().replace(/\s+/g, " "));
+}
+const ignoredAnswer = (key) => "placeholder answer for " + key + " was ignored";
+const workedOut = (answer) => /own working|computed/i.test(answer);
+const flagWorked = (env, key, t, by) => env.DB.prepare("INSERT OR IGNORE INTO state (k, v, updated, by) VALUES (?, ?, ?, ?)").bind("unverified:" + key, "answer was worked out, not read from a source", t, by);
 // The same answer, or one that only adds an explanation after it ("21" and "21, since 7*3"); "4pi" and "4pi/3" differ.
 export function sameAnswer(a, b) {
   const [s, l] = [a, b].map((x) => String(x).toLowerCase().replace(/\s+/g, " ").trim().replace(/\.$/, "")).sort((x, y) => x.length - y.length);
@@ -216,7 +224,7 @@ const upsertState = (env, k, v, t, by) => env.DB.prepare("INSERT INTO state (k, 
 
 async function nodeFlags(env, keys) {
   if (!keys.length) return {};
-  const rows = await inChunks(env, (n) => `SELECT k, v FROM state WHERE k IN (${inList(n)})`, keys.flatMap((k) => ["unverified:" + k, "conflict:" + k, "answer:" + k, "status:" + k, "review:" + k]));
+  const rows = await inChunks(env, (n) => `SELECT k, v FROM state WHERE k IN (${inList(n)})`, keys.flatMap((k) => ["unverified:" + k, "conflict:" + k, "answer:" + k, "status:" + k, "review:" + k, "verified:" + k]));
   const f = {};
   for (const r of rows) { const i = r.k.indexOf(":"); const t = r.k.slice(0, i), key = r.k.slice(i + 1); (f[key] = f[key] || {})[t] = r.v; }
   return f;
@@ -227,6 +235,7 @@ function flagText(f, reveal) {
   if (!f) return "";
   let s = "";
   if (f.unverified) s += `\n⚠ unverified (${f.unverified}): not confirmed from a source`;
+  if (f.verified) s += `\nverified against source (${f.verified})`;
   if (f.review) s += `\n⚠ warden review: ${clip(reviewText(f, reveal), 300)}`;
   if (f.conflict) { try { const c = JSON.parse(f.conflict); s += "\n⚠ conflicting edits, needs a decision: " + c.map((x) => `"${clip(x.text, 80)}" by ${x.by} at ${String(x.at).slice(0, 16)}${x.why ? " (" + clip(x.why, 40) + ")" : ""}`).join(" vs "); } catch {} }
   return s;
@@ -300,10 +309,11 @@ export async function pushExtract(env, a, by) {
   const sid = String(src.id ?? src.canvas_file_id ?? src.url ?? src.title ?? "chat").slice(0, 200);
   const title = String(src.title || sid).slice(0, 200);
   const t = now();
-  const clipped = [];
+  const clipped = [], ignored = [];
   const rows = items.map((it) => {
     const key = normKey(it.key, a.graph), type = String(it.type || "fact").slice(0, 40).toLowerCase();
     const sp = splitAnswer(String(it.text), it.answer, type);
+    if (sp.ignored) ignored.push(ignoredAnswer(key));
     const loc = it.section ? "§" + String(it.section).slice(0, 30) : ""; // pages already show on the source line
     const text = sp.text + (loc && !sp.text.includes(loc) ? ` (${loc})` : "");
     if (text.length > MAX_TEXT || (sp.answer || "").length > MAX_ANSWER) clipped.push(key);
@@ -419,9 +429,10 @@ export async function pushExtract(env, a, by) {
     seenInBatch.add(r.key);
     if (r.answer) {
       const cur = answers.get(tk), same = cur && sameAnswer(cur.v, r.answer);
-      if (!cur || (same ? r.answer.length > cur.v.length : AUTO.includes(cur.by) && (!AUTO.includes(by) || (official && !solved.has(tk))))) {
+      if (!cur || isPlaceholderAnswer(cur.v) || (same ? r.answer.length > cur.v.length : AUTO.includes(cur.by) && (!AUTO.includes(by) || (official && !solved.has(tk))))) {
         if (cur && !same) hist(tk, cur.v, r.answer, `answer replaced by ${title}`);
         stmts.push(upsertState(env, "answer:" + tk, r.answer, t, by));
+        if (workedOut(r.answer)) stmts.push(flagWorked(env, tk, t, by));
         answers.set(tk, { v: r.answer, by });
       } else if (!same) {
         // Two sources disagree: the stored answer stays, the other is kept in history, and the node says so.
@@ -466,7 +477,8 @@ export async function pushExtract(env, a, by) {
     clipped.length && `cut to ${MAX_TEXT} characters: ${clipped.slice(0, 10).join(", ")}; split them into smaller items`,
     total > items.length && `${total - items.length} item(s) without a key or text were left out`,
   ].filter(Boolean);
-  return { added, linked, merged: merges, siblings: siblings || undefined, aliased: aliases || undefined, stubs, source: sid, graphs, clipped: clipped.length ? clipped : undefined, note: notes.length ? notes.join(". ") + "." : undefined };
+  const note = [notes.join(". "), ...ignored].filter(Boolean).join(".\n");
+  return { added, linked, merged: merges, siblings: siblings || undefined, aliased: aliases || undefined, stubs, source: sid, graphs, clipped: clipped.length ? clipped : undefined, note: note ? note + "." : undefined };
 }
 
 async function resolveAlias(env, key) {
@@ -501,16 +513,17 @@ export async function amend(env, a, by) {
     a = { ...a, fix: cur.text };
   }
   const newType = real ? cur.type : String(a.type || (/(slip|trap|mistake)/.test(key) ? "slip" : "fact")).toLowerCase();
-  const sp = noText ? { text: cur.text, answer: a.answer ? String(a.answer) : null } : splitAnswer(String(a.fix), a.answer, newType);
+  const sp = splitAnswer(String(a.fix), a.answer, noText ? null : newType);
   a = { ...a, fix: sp.text || String(a.fix) };
   const norm = (x) => String(x || "").toLowerCase().replace(/\s+/g, " ").trim();
   const sameText = !!cur && cur.type !== "stub" && norm(cur.text) === norm(a.fix); // e.g. only the status or answer changed
   const stmts = [];
   let type, graph, conflict = false;
-  if (sameText) { /* a status/answer-only amend leaves the unverified and warden flags alone */ }
+  if (workedOut(clip(sp.answer || "", MAX_ANSWER))) stmts.push(flagWorked(env, key, t, by));
+  else if (sameText) { /* a status/answer-only amend leaves the unverified and warden flags alone */ }
   else if (/(guess|unverified|assum|not sure|inferred|unconfirmed)/i.test(a.why || "")) stmts.push(env.DB.prepare("INSERT INTO state (k, v, updated, by) VALUES (?, ?, ?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated = excluded.updated, by = excluded.by").bind("unverified:" + key, clip(a.why, 120), t, by));
   else stmts.push(env.DB.prepare("DELETE FROM state WHERE k = ?").bind("unverified:" + key));
-  if (!sameText) stmts.push(env.DB.prepare("DELETE FROM state WHERE k = ?").bind("review:" + key)); // a text amend settles a warden flag
+  if (!sameText) stmts.push(env.DB.prepare("DELETE FROM state WHERE k IN (?, ?)").bind("review:" + key, "verified:" + key)); // a text amend settles a warden flag
   if (sameText) {
     // Same fact, new progress: no text version, no conflict. Status, answer and links are handled below.
     type = cur.type;
@@ -555,7 +568,8 @@ export async function amend(env, a, by) {
     throw e;
   }
   await logEvent(env, by, "amend", `${key}${a.why ? ": " + a.why : ""}`);
-  return { key, status: sameText ? "unchanged text (status/answer updated)" : cur ? "replaced (old version kept in history)" : "created", type, note: a.fix.length > MAX_TEXT || (sp.answer || "").length > MAX_ANSWER ? `cut to ${MAX_TEXT} characters; put the rest in a second node` : undefined, conflict: conflict ? "flagged: a different surface set another value this week; both versions are kept and shown on read" : undefined };
+  const note = [sp.ignored && ignoredAnswer(key), (a.fix.length > MAX_TEXT || (sp.answer || "").length > MAX_ANSWER) && `cut to ${MAX_TEXT} characters; put the rest in a second node`].filter(Boolean).join("\n");
+  return { key, status: sameText ? "unchanged text (status/answer updated)" : cur ? "replaced (old version kept in history)" : "created", type, note: note || undefined, conflict: conflict ? "flagged: a different surface set another value this week; both versions are kept and shown on read" : undefined };
 }
 
 export async function query(env, a, by) {
@@ -642,6 +656,7 @@ export async function getNodes(env, a) {
     const fl = await nodeFlags(env, [...found]);
     for (const n of nodes) {
       if (fl[n.key]?.unverified) n.unverified = fl[n.key].unverified;
+      if (fl[n.key]?.verified) n.verified = fl[n.key].verified;
       if (fl[n.key]?.review) n.warden_review = reviewText(fl[n.key], a.reveal === true);
       if (fl[n.key]?.status) n.status = fl[n.key].status;
       if (fl[n.key]?.answer) n.answer = a.reveal === true ? fl[n.key].answer : "hidden (pass reveal: true to show it)";
@@ -665,7 +680,7 @@ export async function listSources(env, a) {
 }
 
 export async function listGraphs(env) {
-  const cap = Number(env.NODE_CAP || 800);
+  const cap = Number(env.NODE_CAP || 2000);
   // Counting needs a full scan of nodes, and the dashboard asks every minute: cache it; writes clear the cache.
   const hit = await env.DB.prepare("SELECT v, updated FROM state WHERE k = 'cache:graphs'").first();
   let rows = hit && Date.now() - Date.parse(hit.updated) < 600e3 ? JSON.parse(hit.v) : null;
@@ -673,7 +688,7 @@ export async function listGraphs(env) {
     rows = (await env.DB.prepare("SELECT graph, COUNT(*) AS nodes, MAX(updated) AS updated FROM nodes WHERE type != 'stub' GROUP BY graph ORDER BY updated DESC").all()).results;
     await upsertState(env, "cache:graphs", JSON.stringify(rows), now(), "hub").run();
   }
-  return { graphs: rows.map((r) => ({ ...r, note: r.nodes > cap ? `over the ${cap}-node cap: split into sub-graphs (graphify communities)` : undefined })) };
+  return { graphs: rows.map((r) => ({ ...r, note: r.nodes > cap ? `over the ${cap}-node cap` : undefined })) };
 }
 
 export async function requestJob(env, a, by) {
@@ -729,6 +744,11 @@ export async function getBrief(env, a, by) {
   const wlast = await env.DB.prepare("SELECT v, updated FROM state WHERE k = 'warden:last'").first();
   const lines = [`Graph Vader · ${t.slice(0, 10)}`];
   if (wlast && wlast.v && wlast.updated > last) lines.push("Warden: " + clip(wlast.v, 300));
+  let merges = [];
+  try { merges = JSON.parse((await env.DB.prepare("SELECT v FROM state WHERE k = 'warden:merges'").first())?.v || "[]").filter((p) => Array.isArray(p) && p.length === 2); } catch {}
+  if (merges.length) { const ks = [...new Set(merges.flat())], live = new Set((await inChunks(env, (n) => `SELECT key FROM nodes WHERE key IN (${inList(n)})`, ks)).map((r) => r.key)), al = new Map((await inChunks(env, (n) => `SELECT k, v FROM state WHERE k IN (${inList(n)})`, ks.map((k) => "alias:" + k))).map((r) => [r.k.slice(6), r.v])); merges = merges.filter(([x, y]) => live.has(x) && live.has(y) && al.get(x) !== y && al.get(y) !== x); }
+  const mergesSeen = (await env.DB.prepare("SELECT v FROM state WHERE k = 'brief:merges_seen'").first())?.v || "[]", mergesNew = merges.length > 0 && JSON.stringify(merges) !== mergesSeen; // a known list never re-notifies
+  if (merges.length) lines.push("Possible duplicates: " + merges.map((p) => p.join(" = ")).join(", "));
   const autoq = (await env.DB.prepare("SELECT id, kind, title, source FROM jobs WHERE status = 'approved' ORDER BY created").all()).results;
   const gq = autoq.filter((j) => j.kind !== "claude_extract"), cq = autoq.filter((j) => j.kind === "claude_extract");
   if (cq.length) lines.push("Claude to-do (approved): " + cq.map((j) => { const x = JSON.parse(j.source || "{}"); return `${j.title} (${j.id}; source.id ${x.id}${x.canvas_file_id ? ", Canvas file " + x.canvas_file_id : ""})`; }).join(" · ") + " · read the file yourself, then push_extract with that source.id");
@@ -740,8 +760,9 @@ export async function getBrief(env, a, by) {
   if (realFail.length) lines.push("Failed: " + realFail.map((j) => `${j.title} (${j.id})`).join(" · "));
   if (limits) lines.push(`Limits: Session ${limits.session ?? "?"}${limits.session_resets ? " · resets " + limits.session_resets : ""} · Week ${limits.week ?? "?"}${limits.week_resets ? " · resets " + limits.week_resets : ""}`);
   if (due.length) lines.push("Reply: approve all · approve <id> · skip <id>");
-  const quiet = !added.length && !due.length && !failed.length && !cq.length && !(wlast && wlast.v && wlast.updated > last);
+  const quiet = !mergesNew && !added.length && !due.length && !failed.length && !cq.length && !(wlast && wlast.v && wlast.updated > last);
   if (a.mark_seen) await env.DB.prepare("INSERT INTO state (k, v, updated, by) VALUES ('last_brief_at', ?, ?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated = excluded.updated, by = excluded.by").bind(t, t, by).run();
+  if (a.mark_seen && mergesNew) await upsertState(env, "brief:merges_seen", JSON.stringify(merges), t, by).run();
   return { text: quiet ? "Graph Vader: nothing new, nothing to approve." : lines.join("\n"), quiet, added, pending: due.map(({ id, kind, title, created }) => ({ id, kind, title, created, warden: wnotes[id], stale: stale.includes(due.find((d) => d.id === id)) })), failed, limits, warden: wlast ? { summary: wlast.v, at: wlast.updated } : undefined };
 }
 
@@ -803,6 +824,8 @@ export async function approve(env, a, by, opts = {}) {
     try {
       const r = job.kind === "new_graph" ? await runNewGraph(env, job, by) : job.kind === "warden_fix" ? await applyWardenFix(env, job, by) : job.kind === "warden_task" ? await runWardenTask(env, job, by, opts.apiKey) : await runGeminiJob(env, job, by, a.return_items === true, opts.apiKey);
       await env.DB.prepare("UPDATE jobs SET status = 'done', updated = ?, result = ? WHERE id = ?").bind(now(), JSON.stringify(r), job.id).run();
+      // A Gemini retry that worked makes the warden's fallback Claude job for the same file pointless: close it so it stops asking for an OK.
+      if (job.kind === "gemini_extract") await env.DB.prepare("UPDATE jobs SET status = 'done', updated = ?, result = ? WHERE kind = 'claude_extract' AND requested_by = 'warden' AND json_extract(source, '$.id') = ? AND status IN ('pending','approved')").bind(now(), JSON.stringify({ fulfilled_by: "gemini", job: job.id }), String(JSON.parse(job.source).id)).run();
       results.push({ id: job.id, title: job.title, status: "done", ...r });
     } catch (e) {
       const msg = String(e.message || e).slice(0, 400);
@@ -910,6 +933,13 @@ export function salvageItems(text) {
   return out;
 }
 
+const gemReason = async (r) => {
+  const t = await r.text().catch(() => "");
+  let m = t;
+  try { m = JSON.parse(t).error?.message || t; } catch {}
+  return m ? ": " + clip(m.replace(/\s+/g, " "), 160) : "";
+};
+
 async function geminiUpload(env, bytes, mime, name, apiKey) {
   const key = (apiKey || env.GEMINI_API_KEY).trim();
   const start = await fetch(`${GEM}/upload/v1beta/files`, {
@@ -918,9 +948,10 @@ async function geminiUpload(env, bytes, mime, name, apiKey) {
     body: JSON.stringify({ file: { display_name: String(name).slice(0, 100) } }),
   });
   const upUrl = start.headers.get("x-goog-upload-url");
-  if (!start.ok || !upUrl) throw new Error(`Gemini upload start failed: HTTP ${start.status}`);
+  // Gemini says why in the body (bad mime type, empty file, bad key): keep it, or a 400 is impossible to diagnose.
+  if (!start.ok || !upUrl) throw new Error(`Gemini upload start failed: HTTP ${start.status} (${mime}, ${bytes.byteLength} bytes)${await gemReason(start)}`);
   const up = await fetch(upUrl, { method: "POST", headers: { "X-Goog-Upload-Offset": "0", "X-Goog-Upload-Command": "upload, finalize" }, body: bytes });
-  if (!up.ok) throw new Error(`Gemini upload failed: HTTP ${up.status}`);
+  if (!up.ok) throw new Error(`Gemini upload failed: HTTP ${up.status}${await gemReason(up)}`);
   let file = (await up.json()).file;
   for (let i = 0; i < 20 && file.state === "PROCESSING"; i++) {
     await new Promise((r) => setTimeout(r, 1000));
@@ -1091,7 +1122,7 @@ async function reviewJob(env, id) {
   }
   // Same title is not the same file ("Tutorial.pdf" exists twice in a course), so this is a remark, not a reason to drop it.
   // The same file under two ids costs nothing extra: runGeminiJob compares the content first.
-  const twin = await env.DB.prepare("SELECT id FROM jobs WHERE status IN ('pending','approved') AND id != ? AND lower(title) = lower(?) AND COALESCE(graph, '') = COALESCE(?, '')").bind(id, String(job.title || ""), job.graph).first();
+  const twin = await env.DB.prepare("SELECT id FROM jobs WHERE status IN ('pending','approved') AND id != ? AND lower(title) = lower(?) AND COALESCE(graph, '') = COALESCE(?, '') AND COALESCE(json_extract(source, '$.id'), '') != ?").bind(id, String(job.title || ""), job.graph, String(src.id)).first();
   if (twin) notes.push(`same title as ${twin.id}, but a different file`);
   const note = [await maybeAutoApprove(env, job), ...notes].filter(Boolean).join("; ");
   if (note) await upsertState(env, "warden:job:" + id, note, now(), "warden").run();
@@ -1113,7 +1144,8 @@ async function maybeAutoApprove(env, job) {
 // Every 15 minutes: run queued Gemini work. Lane 1 is the main key; when the backlog is big the warden's own key
 // joins as lane 2. Each lane stops at its first quota wall. Failed jobs with a passing error (quota, timeout) are
 // retried once an hour has passed; after MAX_ATTEMPTS a file becomes a Claude job that waits for the user's OK.
-const TRANSIENT_RE = /HTTP (429|500|502|503|504|524)|CANVAS_TOKEN is not set|GEMINI_API_KEY is not set|Too many subrequests|lookup failed: HTTP 403|timed? ?out|cut off|no text/i;
+// "upload start failed: HTTP 400" counts as passing: on 2026-12-29 every upload in one 15-minute pass got it and the same files went through later.
+const TRANSIENT_RE = /HTTP (429|500|502|503|504|524)|upload start failed: HTTP 400|CANVAS_TOKEN is not set|GEMINI_API_KEY is not set|Too many subrequests|lookup failed: HTTP 403|timed? ?out|cut off|no text/i;
 const MAX_ATTEMPTS = 4, BACKLOG_HELP = 5, PER_LANE = 5;
 async function noteAttempt(env, job, msg) {
   const k = "attempts:" + job.id;
@@ -1194,14 +1226,15 @@ async function drainQueue(env, by = "warden-auto", force = false) {
   return { ran: out.length, done: out.filter((r) => r.status === "done").length, left: queue.length, lanes: lanes.map((l) => l.name), results: out };
 }
 
-async function healthChecks(env) {
-  const cap = Number(env.NODE_CAP || 800);
+async function healthChecks(env, unanswered) {
+  const cap = Number(env.NODE_CAP || 2000);
   const cutoff = new Date(Date.now() - STALE_DAYS * DAY).toISOString();
   const all = async (sql, ...b) => (await env.DB.prepare(sql).bind(...b).all()).results;
   const per = {};
   const add = (rows, field) => { for (const r of rows) (per[r.root] = per[r.root] || {})[field] = r.n; };
   add(await all(`SELECT ${ROOT_SQL} AS root, COUNT(*) AS n FROM nodes WHERE type != 'stub' GROUP BY root`), "nodes");
-  add(await all(`SELECT ${ROOT_SQL} AS root, COUNT(*) AS n FROM nodes n WHERE type IN (${QTYPES.map(() => "?").join(",")}) AND NOT EXISTS (SELECT 1 FROM state WHERE k = 'answer:' || n.key) GROUP BY root`, ...QTYPES), "no_answer");
+  const over = await all("SELECT graph, COUNT(*) AS n FROM nodes WHERE type != 'stub' GROUP BY graph HAVING COUNT(*) > ?", cap);
+  for (const root of unanswered.values()) { const o = per[root]; o.no_answer = (o.no_answer || 0) + 1; }
   add(await all(`SELECT ${ROOT_SQL} AS root, COUNT(*) AS n FROM nodes WHERE type = 'stub' GROUP BY root`), "stubs");
   add(await all(`SELECT ${ROOT_SQL} AS root, COUNT(*) AS n FROM nodes n WHERE type NOT IN ('stub','session','progress','slip','trap','map','open') AND key NOT LIKE '%/session/%' AND NOT EXISTS (SELECT 1 FROM sources s WHERE s.key = n.key) GROUP BY root`), "no_source");
   const flags = await all("SELECT k, updated FROM state WHERE k LIKE 'conflict:%' OR k LIKE 'unverified:%' OR k LIKE 'review:%'");
@@ -1216,7 +1249,8 @@ async function healthChecks(env) {
   const lines = [];
   for (const [root, o] of Object.entries(per).sort((x, y) => (y[1].nodes || 0) - (x[1].nodes || 0))) {
     if (!o.nodes) continue;
-    o.over_cap = o.nodes > cap || undefined;
+    const large = over.filter((g) => rootOf(g.graph) === root);
+    o.over_cap = large.length > 0 || undefined;
     o.source_check_days = checked[root] ? Math.floor((Date.now() - Date.parse(checked[root])) / DAY) : null;
     const bits = [];
     if (o.no_answer) bits.push(`${o.no_answer} questions without answers`);
@@ -1225,7 +1259,7 @@ async function healthChecks(env) {
     if (o.conflicts) bits.push(`${o.conflicts} open conflicts`);
     if (o.reviews) bits.push(`${o.reviews} warden flags`);
     if (o.stale_unverified) bits.push(`${o.stale_unverified} guesses unverified for 7+ days`);
-    if (o.over_cap) bits.push(`over the ${cap}-node cap`);
+    for (const g of large) bits.push(`${g.graph} (${g.n}) over the ${cap}-node cap`);
     if (o.nodes >= 20 && (o.source_check_days == null || o.source_check_days > 3)) bits.push(o.source_check_days == null ? "never checked for new files" : `no new-file check for ${o.source_check_days} days`);
     if (bits.length) lines.push(`${root}: ${bits.join(", ")}`);
   }
@@ -1275,7 +1309,7 @@ async function runAudit(env, cand) {
   if (!apiKey) return { skipped: "WARDEN_GEMINI_KEY is not set, so no file audit ran" };
   const graph = normGraph(cand.loc.graph) || rootOf(cand.graph) || "general";
   const { bytes, mime } = await fetchSource(env, { id: cand.id, ...cand.loc });
-  const have = (await env.DB.prepare("SELECT n.key, n.type, n.text, (SELECT v FROM state WHERE k = 'answer:' || n.key) AS answer FROM sources s JOIN nodes n ON n.key = s.key WHERE s.source_id = ? ORDER BY n.key LIMIT 220").bind(cand.id).all()).results;
+  const have = (await env.DB.prepare("SELECT n.key, n.type, n.ver, n.text, (SELECT v FROM state WHERE k = 'answer:' || n.key) AS answer FROM sources s JOIN nodes n ON n.key = s.key WHERE s.source_id = ? ORDER BY n.key LIMIT 220").bind(cand.id).all()).results;
   const listing = have.map((n) => `${n.key} | ${n.type} | ${clip(n.text, 220)}${n.answer ? " | answer: " + clip(n.answer, 120) : ""}`).join("\n");
   const prompt =
     `You are the data warden for a shared study knowledge graph that AI tutors read instead of re-reading course files. Below is everything the graph currently holds from the document "${cand.title}". Read the whole document and audit that submission.\n` +
@@ -1302,6 +1336,10 @@ async function runAudit(env, cand) {
   const coverage = clip(out.data.coverage || "", 300);
   const t = now();
   await upsertState(env, "audited:" + cand.id, JSON.stringify({ title: cand.title, coverage, missing: missing.length, wrong: wrong.length }), t, "warden").run();
+  const suspect = new Set(wrong.map((w) => w.key));
+  const doubts = await nodeFlags(env, have.map((n) => n.key)); // a recorded doubt (guess, warden flag, conflict) is not settled by "nothing wrong found"
+  const verified = have.filter((n) => !suspect.has(n.key) && !doubts[n.key]?.unverified && !doubts[n.key]?.review && !doubts[n.key]?.conflict).map((n) => env.DB.prepare("INSERT OR REPLACE INTO state (k, v, updated, by) SELECT ?, ?, ?, 'warden' WHERE EXISTS (SELECT 1 FROM nodes WHERE key = ? AND ver = ?)").bind("verified:" + n.key, t.slice(0, 10), t, n.key, n.ver));
+  for (let i = 0; i < verified.length; i += 90) await env.DB.batch(verified.slice(i, i + 90));
   let job;
   if (missing.length || wrong.length) {
     job = rid("job");
@@ -1339,7 +1377,7 @@ async function sourceLocator(env) {
 // Plans repair tasks per source file: fill missing answers, settle conflicts, fill empty linked nodes.
 // One task = one Gemini call on one file. A file+mode is re-planned at most weekly.
 const TASK_CAP = 6;
-async function planRepairs(env) {
+async function planRepairs(env, unanswered) {
   const locate = await sourceLocator(env);
   const weekAgo = new Date(Date.now() - STALE_DAYS * DAY).toISOString();
   const recent = new Set((await env.DB.prepare("SELECT k FROM state WHERE k LIKE 'tasked:%' AND updated > ?").bind(weekAgo).all()).results.map((r) => r.k));
@@ -1350,8 +1388,8 @@ async function planRepairs(env) {
     if (recent.has("tasked:" + k) || open.has(k) || !locate(sid)) return;
     (groups[k] = groups[k] || { mode, sid, title, graph: rootOf(graph), keys: new Set() }).keys.add(key);
   };
-  const noAns = (await env.DB.prepare(`SELECT n.key, n.graph, s.source_id AS sid, s.title FROM nodes n JOIN sources s ON s.key = n.key WHERE n.type IN (${QTYPES.map(() => "?").join(",")}) AND NOT EXISTS (SELECT 1 FROM state WHERE k = 'answer:' || n.key)`).bind(...QTYPES).all()).results;
-  for (const r of noAns) addTo("answers", r.sid, r.title, r.graph, r.key);
+  const noAns = (await env.DB.prepare(`SELECT n.key, n.graph, s.source_id AS sid, s.title FROM nodes n JOIN sources s ON s.key = n.key WHERE n.type IN (${QTYPES.map(() => "?").join(",")})`).bind(...QTYPES).all()).results;
+  for (const r of noAns) if (unanswered.has(r.key)) addTo("answers", r.sid, r.title, r.graph, r.key);
   const conf = (await env.DB.prepare("SELECT substr(st.k, 10) AS key, n.graph, s.source_id AS sid, s.title FROM state st JOIN nodes n ON n.key = substr(st.k, 10) JOIN sources s ON s.key = n.key WHERE st.k LIKE 'conflict:%'").all()).results;
   for (const r of conf) addTo("conflicts", r.sid, r.title, r.graph, r.key);
   const stubs = (await env.DB.prepare("SELECT st.key, st.graph, s.source_id AS sid, s.title FROM nodes st JOIN edges e ON (e.b = st.key OR e.a = st.key) JOIN sources s ON s.key = (CASE WHEN e.b = st.key THEN e.a ELSE e.b END) WHERE st.type = 'stub'").all()).results;
@@ -1417,9 +1455,11 @@ async function runWardenTask(env, job, by, apiKey) {
   const byKey = Object.fromEntries(nodes.map((n) => [n.key, n]));
   let applied = 0, flagged = 0;
   if (src.mode === "answers") {
+    const current = new Map((await inChunks(env, (n) => `SELECT k, v FROM state WHERE k IN (${inList(n)})`, keys.map((k) => "answer:" + k))).map((r) => [r.k.slice(7), r.v]));
     for (const a of out.data.answers || []) {
-      if (!want.has(a.key) || !String(a.answer || "").trim()) continue;
-      stmts.push(env.DB.prepare("INSERT INTO state (k, v, updated, by) VALUES (?, ?, ?, 'warden') ON CONFLICT(k) DO NOTHING").bind("answer:" + a.key, clip(a.answer, MAX_ANSWER), t));
+      const old = current.get(a.key);
+      if (!want.has(a.key) || !String(a.answer || "").trim() || isPlaceholderAnswer(a.answer) || (old && !isPlaceholderAnswer(old))) continue;
+      stmts.push(env.DB.prepare("INSERT INTO state (k, v, updated, by) VALUES (?, ?, ?, 'warden') ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated = excluded.updated, by = excluded.by WHERE state.v = ?").bind("answer:" + a.key, clip(a.answer, MAX_ANSWER), t, old ?? null));
       applied++;
     }
   } else if (src.mode === "conflicts") {
@@ -1530,8 +1570,10 @@ export async function runWarden(env, a, by) {
   const pend = (await env.DB.prepare("SELECT id FROM jobs WHERE status = 'pending' AND kind = 'gemini_extract'").all()).results;
   let flagged = 0;
   for (const p of pend) if (await reviewJob(env, p.id)) flagged++;
-  const health = await healthChecks(env);
-  const repairs = a.repairs === false ? [] : await planRepairs(env);
+  const questions = (await env.DB.prepare(`SELECT n.key, ${ROOT_SQL} AS root, s.v FROM nodes n LEFT JOIN state s ON s.k = 'answer:' || n.key WHERE n.type IN (${QTYPES.map(() => "?").join(",")})`).bind(...QTYPES).all()).results;
+  const unanswered = new Map(questions.filter((r) => !r.v || isPlaceholderAnswer(r.v)).map((r) => [r.key, r.root]));
+  const health = await healthChecks(env, unanswered);
+  const repairs = a.repairs === false ? [] : await planRepairs(env, unanswered);
   let audit = null;
   if (a.audit !== false) {
     const done = await env.DB.prepare("SELECT v FROM state WHERE k = 'warden:audit_day'").first();

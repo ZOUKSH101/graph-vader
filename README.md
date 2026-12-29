@@ -85,7 +85,7 @@ Graph Vader is designed to run for free:
 
 - The Cloudflare free plan allows about 50 outbound subrequests per invocation. Each Gemini job therefore runs in its own invocation, started through the worker's `SELF` service binding, one job at a time.
 - Gemini free quotas are per Google Cloud project and can run out; jobs are retried, and the warden can use a second key from a separate project.
-- A graph is capped at 800 nodes (`NODE_CAP`); bigger graphs are flagged so you can split them into sub-graphs.
+- A graph is capped at 2000 nodes (`NODE_CAP`); bigger graphs are flagged in list_graphs and the nightly health check. Don't split a course into sub-graphs: the duplicate check on new items only compares nodes in the same graph.
 - Canvas file links are signed and expire, so files are fetched through the API by id rather than stored as links.
 - Search is SQLite full-text search, not embeddings: good for names, terms and keywords, weaker for vague paraphrase.
 

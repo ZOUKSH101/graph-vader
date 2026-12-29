@@ -26,7 +26,7 @@ enabled = true
 # Canvas is optional. Only used when the CANVAS_TOKEN secret is set; otherwise the Canvas check is skipped.
 CANVAS_BASE_URL = "https://YOUR-SCHOOL.instructure.com"
 GEMINI_MODELS = "gemini-flash-lite-latest,gemini-flash-latest"
-NODE_CAP = "800"
+NODE_CAP = "2000"
 
 # Secrets (never stored in this file), set with `npx wrangler secret put <NAME>`:
 #   URL_KEY           - random path key; the connector URL is https://<worker>/mcp/<URL_KEY>
